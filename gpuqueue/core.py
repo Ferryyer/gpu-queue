@@ -312,11 +312,16 @@ class Store:
                 withdrawn_at TEXT
             )""")
 
+    @contextlib.contextmanager
     def connect(self):
         connection = sqlite3.connect(self.root / 'queue.sqlite3', timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute('PRAGMA synchronous=FULL')
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute('PRAGMA synchronous=FULL')
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def tasks(self):
         with self.connect() as connection:
