@@ -185,13 +185,13 @@ class QueueTests(unittest.TestCase):
  def test_runner_silent_child_keeps_ten_second_heartbeats(self):
   result, _, writes, timeouts, _ = self.run_output_events([(30.5, b'')])
   self.assertEqual(result, 0)
-  self.assertEqual(timeouts, [10, 10, 10, 10])
+  self.assertEqual(timeouts, [10, 5, 5, 10, 10])
   self.assertEqual([at for at, _ in writes[3:-2]], [10, 20, 30])
 
  def test_runner_output_before_silence_does_not_postpone_heartbeat(self):
   result, _, writes, timeouts, _ = self.run_output_events([(9.75, b'progress'), (20.5, b'')])
   self.assertEqual(result, 0)
-  self.assertEqual(timeouts, [10, 0.25, 10, 10])
+  self.assertEqual(timeouts, [10, 0.25, 5, 5, 10])
   self.assertEqual([at for at, _ in writes[3:-2]], [10, 20])
 
  def test_runner_early_eof_keeps_heartbeat_until_child_exits(self):

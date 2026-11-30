@@ -1,14 +1,125 @@
 """Foreground GPU pipeline. Reads immutable input; never applies for resources."""
-import datetime as dt
+import csv
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+from queue import Empty, Queue
+import selectors
+import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
-import selectors
+
+TELEMETRY_INTERVAL = 15
+GPU_FIELDS = 'index,uuid,name,memory.total,memory.used,utilization.gpu,temperature.gpu'
+UNAVAILABLE_METRICS = {'N/A', '[N/A]', 'Not Supported', '[Not Supported]'}
+
+
+def validate_telemetry(payload, current):
+    """Check and allowlist the fields shared by runner and probe samples."""
+    stamp = payload['at']
+    if type(stamp) not in (int, float) or not math.isfinite(stamp) or not 0 < stamp <= current+5:
+        raise ValueError('Invalid GPU sample time')
+    host = payload.get('host', '')
+    if not isinstance(host, str):
+        raise ValueError('Invalid GPU host')
+    if not isinstance(payload['gpus'], list) or not isinstance(payload['apps'], list):
+        raise ValueError('Invalid GPU telemetry')
+
+    gpus, indexes, devices = [], set(), set()
+    for gpu in payload['gpus']:
+        index, device, name = (gpu[key] for key in ('index', 'uuid', 'name'))
+        total, used, utilization = (gpu[key] for key in ('total_mb', 'used_mb', 'utilization'))
+        temperature = gpu.get('temperature_c')
+        metrics = (total, used, utilization) if temperature is None else (total, used, utilization, temperature)
+        if (type(index) is not int or index < 0 or index in indexes
+                or not isinstance(device, str) or not device.strip() or device in devices
+                or not isinstance(name, str) or not name.strip()
+                or any(type(n) not in (int, float) or not math.isfinite(n) or n < 0 for n in metrics)
+                or total <= 0 or used > total or utilization > 100):
+            raise ValueError('Invalid GPU metrics')
+        indexes.add(index)
+        devices.add(device)
+        gpus.append(dict(index=index, uuid=device, name=name, total_mb=total,
+                         used_mb=used, utilization=utilization, temperature_c=temperature))
+    if not gpus:
+        raise ValueError('Missing GPU metrics')
+
+    apps = payload['apps']
+    for row in apps:
+        if (not isinstance(row, list) or len(row) != 2
+                or not isinstance(row[0], str) or not row[0].strip()
+                or not isinstance(row[1], str) or not row[1].isdecimal()):
+            raise ValueError('Invalid GPU compute process')
+    return dict(gpus=gpus, apps=apps, at=stamp, host=host)
+
+
+def parse_smi_telemetry(payload, current):
+    gpus = []
+    for row in csv.reader(payload['gpus'].splitlines(), skipinitialspace=True):
+        if len(row) not in (6, 7):
+            raise ValueError('Invalid GPU metrics')
+        temperature = row[6].strip() if len(row) == 7 else 'N/A'
+        gpus.append(dict(index=int(row[0]), uuid=row[1].strip(), name=row[2].strip(),
+                         total_mb=float(row[3]), used_mb=float(row[4]), utilization=float(row[5]),
+                         temperature_c=None if temperature in UNAVAILABLE_METRICS else float(temperature)))
+    apps = [[field.strip() for field in row]
+            for row in csv.reader(payload['apps'].splitlines(), skipinitialspace=True)]
+    return validate_telemetry(dict(gpus=gpus, apps=apps, at=payload['at'],
+                                   host=payload.get('host', '')), current)
+
+
+def query_smi(fields):
+    result = subprocess.run(['nvidia-smi', fields, '--format=csv,noheader,nounits'],
+                            capture_output=True, text=True, timeout=5)
+    result.check_returncode()
+    return result.stdout.strip()
+
+
+class TelemetrySampler:
+    """Run at most one sample off the heartbeat and log-draining thread."""
+    def __init__(self):
+        self.next_at = time.monotonic()
+        self.results = Queue(maxsize=1)
+        self.pending = False
+
+    def sample(self):
+        try:
+            gpus = query_smi('--query-gpu='+GPU_FIELDS)
+            stamp = time.time()
+            apps = query_smi('--query-compute-apps=gpu_uuid,pid')
+            sample = parse_smi_telemetry(dict(gpus=gpus, apps=apps, at=stamp,
+                                              host=socket.gethostname()), time.time())
+        except Exception:
+            sample = None
+        self.results.put_nowait(sample)
+
+    def collect(self, status):
+        if self.pending:
+            try:
+                sample = self.results.get_nowait()
+            except Empty:
+                return
+            self.pending = False
+            if sample is not None and sample['at'] > status.get('telemetry', {}).get('at', 0):
+                status['telemetry'] = sample
+
+    def tick(self, status):
+        self.collect(status)
+        current = time.monotonic()
+        if current >= self.next_at:
+            self.next_at = current + TELEMETRY_INTERVAL
+            if not self.pending:
+                try:
+                    Thread(target=self.sample, daemon=True).start()
+                    self.pending = True
+                except Exception:
+                    pass
+
 
 def write(path, value):
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.state-')
@@ -66,6 +177,8 @@ def execute(folder):
         if len(device_ids) != doc['resources']['gpus'] or not set(device_ids).issubset(set(gpu.stdout.split())):
             raise RuntimeError('Assigned GPU identity is unavailable')
         status['gpu_verified'] = True
+        sampler = TelemetrySampler()
+        sampler.tick(status)
         for index, step in enumerate(doc['steps']):
             # Verify the frozen code again at step boundaries.
             for relative, digest in doc['files'].items():
@@ -92,7 +205,7 @@ def execute(folder):
             selector.register(process.stdout, selectors.EVENT_READ)
             while selector.get_map():
                 # Output must not trigger a status fsync or delay the next heartbeat.
-                timeout = max(0, 10 - (time.monotonic() - heartbeat_at))
+                timeout = max(0, min(heartbeat_at+10, sampler.next_at) - time.monotonic())
                 for key, _ in selector.select(timeout=timeout):
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
@@ -102,6 +215,7 @@ def execute(folder):
                         os.replace(log, log.with_suffix('.previous.log'))
                     with log.open('ab') as stream:
                         stream.write(chunk)
+                sampler.tick(status)
                 heartbeat_now = time.monotonic()
                 if heartbeat_now - heartbeat_at >= 10:
                     status['updated_at'] = time.time()
@@ -111,14 +225,18 @@ def execute(folder):
             process.stdout.close()
             # EOF only closes the log stream; the child may still be computing.
             while True:
-                timeout = max(0, 10 - (time.monotonic() - heartbeat_at))
+                timeout = max(0, min(heartbeat_at+10, sampler.next_at) - time.monotonic())
                 try:
                     code = process.wait(timeout=timeout)
                     break
                 except subprocess.TimeoutExpired:
-                    status['updated_at'] = time.time()
-                    write(state_file, status)
-                    heartbeat_at = time.monotonic()
+                    sampler.tick(status)
+                    heartbeat_now = time.monotonic()
+                    if heartbeat_now - heartbeat_at >= 10:
+                        status['updated_at'] = time.time()
+                        write(state_file, status)
+                        heartbeat_at = heartbeat_now
+            sampler.collect(status)
             record.update(exit_code=code, finished_at=time.time())
             if code != 0:
                 record['state'] = 'failed'

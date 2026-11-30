@@ -151,7 +151,7 @@ class RequestDiagnosticsTests(unittest.TestCase):
             REQUEST: dict(id=REQUEST, status='pending', recorded_phase='submitted'),
             'available': resource,
         }
-        for change in [dict(at=time.time()-100),
+        for change in [dict(at=time.time()-181),
                        dict(gpus=[dict(uuid='GPU-1', total_mb=81920, used_mb=81920)]),
                        dict(apps=[['GPU-1', '999']])]:
             with self.subTest(change=change):
@@ -177,7 +177,7 @@ class RequestDiagnosticsTests(unittest.TestCase):
     def test_late_probe_reuses_old_gpu_once_and_preserves_pending_replacement(self):
         task = self.task()
         old = self.enable_replacement()
-        old['probe'] = dict(job='late-probe', at=time.time()-101)
+        old['probe'] = dict(job='late-probe', at=time.time()-181)
         self.adapter.lark = Mock(side_effect=[{'questions': []}, {'record_id': 'new-receipt'}])
         self.service.cycle()
         task = self.store.get(task['id'])
@@ -451,7 +451,7 @@ class RequestDiagnosticsTests(unittest.TestCase):
         self.adapter.lark.assert_not_called()
 
     def test_actual_probe_timeout_records_evidence_without_claiming_release(self):
-        resource = dict(id=REQUEST, status='ready', probe=dict(job='unclaimed', at=time.time()-101))
+        resource = dict(id=REQUEST, status='ready', probe=dict(job='unclaimed', at=time.time()-181))
         self.adapter.refresh_probe(resource)
         self.assertTrue(self.adapter.probe_timed_out(resource))
         self.assertEqual(resource['status'], 'unknown')

@@ -3,7 +3,6 @@ import csv
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -12,11 +11,61 @@ import time
 import uuid
 from .core import HOME, atomic_json, read_json, now
 from .feishu import FeishuAuthError, PlatformError, auth_error, command, verify_user
-from .serverbox import publish as publish_serverbox
+from .runner import parse_smi_telemetry, validate_telemetry
+from .serverbox import FRESH_TTL_S, publish as publish_serverbox
 from .resources import record_terminal
 
 FORM = 'shrcn3qH6A3KPzzS07UzvgAUAkh'
 TRUSTED_SENDER = 'cli_aa59fbf9c878dd0b'
+RUNNER_FRESH_TTL = 45
+RUNNER_HEARTBEAT_TTL = 90
+PROBE_CLAIM_TIMEOUT = 180
+PARALLEL_SAMPLE_WINDOW = 900
+PARALLEL_MAX_GAP = 190
+PARALLEL_IDLE_LOOKBACK = 330
+
+
+def telemetry_is_fresh(resource):
+    stamp = (resource.get('telemetry') or {}).get('at', 0)
+    return stamp > 0 and -5 <= time.time()-stamp <= FRESH_TTL_S
+
+
+def sustained_low_utilization(samples, current):
+    # Only the latest continuous idle period counts toward parallel admission.
+    recent = sorted((s for s in samples if -5 <= current-s['at'] < PARALLEL_SAMPLE_WINDOW),
+                    key=lambda sample: sample['at'], reverse=True)
+    if not recent:
+        return False
+    if any(current-s['at'] < PARALLEL_IDLE_LOOKBACK and s['utilization'] >= 30 for s in recent):
+        return False
+    latest = previous = recent[0]['at']
+    for count, sample in enumerate(recent, 1):
+        stamp = sample['at']
+        if sample['utilization'] >= 30 or previous-stamp > PARALLEL_MAX_GAP:
+            break
+        if count >= 5 and latest-stamp >= 270:
+            return True
+        previous = stamp
+    return False
+
+
+def record_telemetry(resource, telemetry):
+    stamp = telemetry['at']
+    previous = (resource.get('telemetry') or {}).get('at', 0)
+    if stamp > previous:
+        resource['telemetry'] = telemetry
+        samples = resource.setdefault('samples', [])
+        samples.append({'at': stamp, 'utilization': max(g['utilization'] for g in telemetry['gpus'])})
+        resource['samples'] = [sample for sample in samples if stamp-sample['at'] < PARALLEL_SAMPLE_WINDOW]
+    resource['status'] = 'online'
+    resource.pop('error', None)
+    resource.pop('probe_invalid', None)
+    if stamp >= resource.get('sample_requested_at', 0):
+        resource.pop('sample_requested_at', None)
+        resource.pop('monitor', None)
+    if resource.get('probe_timeout'):
+        resource['last_probe_timeout'] = resource.pop('probe_timeout')
+
 
 def memory_mb(resources):
     # Manifests use decimal GB; nvidia-smi reports binary MiB.
@@ -234,36 +283,38 @@ class Markflow:
             self.persist()
             publish_serverbox(self.resources, self.home)
 
-    def recover_active_probe(self, resource):
-        """Retry only diagnostics, with fresh evidence from an existing runner.
+    def active_runners(self, resource):
+        for task in self.store.tasks():
+            internal = task['internal']
+            if (internal.get('request_uuid') != resource['id'] or not internal.get('approved_at')
+                    or internal.get('dispatch') != 'submitted' or not internal.get('job_uuid')
+                    or internal.get('stop_requested_at') or internal.get('stop_confirmed')
+                    or task['public']['state'] not in ['dispatching', 'starting', 'running']):
+                continue
+            path = self.store.root/'tasks'/task['id']/'run/status.json'
+            try:
+                with path.open() as stream:
+                    if os.fstat(stream.fileno()).st_uid != os.getuid():
+                        continue
+                    runner = json.load(stream)
+            except (OSError, ValueError):
+                continue
+            if (isinstance(runner, dict) and runner.get('gpu_verified') is True
+                    and runner.get('state') in ['starting', 'running']):
+                yield task, runner
 
-        A pending probe keeps its identity until its actual receipt arrives.
-        Historical notices and old running receipts cannot trigger retries.
-        """
+    def recover_active_probe(self, resource, runners):
+        """Retry diagnostics when a legacy runner still has a fresh heartbeat."""
         if not (self.probe_timed_out(resource) or
                 resource['status'] == 'unknown' and resource.get('probe_invalid')) or resource.get('probe'):
             return
         monitor = resource.get('monitor') or {}
         if monitor.get('attempts', 0) >= 3 or time.time()-monitor.get('at', 0) < 30:
             return
-        for task in self.store.tasks():
-            internal = task['internal']
-            if (internal.get('request_uuid') != resource['id'] or not internal.get('approved_at')
-                    or internal.get('dispatch') != 'submitted' or not internal.get('job_uuid')
-                    or internal.get('stop_requested_at')
-                    or task['public']['state'] not in ['starting', 'running']):
-                continue
-            try:
-                runner = read_json(self.store.root/'tasks'/task['id']/'run/status.json', {})
-                if not isinstance(runner, dict):
-                    continue
-            except (OSError, ValueError):
-                # Unreadable runner evidence cannot authorize a diagnostic retry.
-                continue
+        for task, runner in runners:
             at = runner.get('updated_at')
-            if (runner.get('gpu_verified') is not True or runner.get('state') != 'running'
-                    or not isinstance(at, (int, float)) or not math.isfinite(at)
-                    or not -5 <= time.time()-at < 90):
+            if (runner['state'] != 'running' or type(at) not in (int, float)
+                    or not -5 <= time.time()-at < RUNNER_HEARTBEAT_TTL):
                 continue
             old_job = (resource.get('probe_timeout') or {}).get('job')
             if old_job and old_job != (resource.get('probe_invalid') or {}).get('job'):
@@ -279,9 +330,28 @@ class Markflow:
             return
 
     def refresh_probe(self, resource, *, active=True):
-        if resource['status'] not in ['ready', 'online'] and not (
-                resource['status'] == 'unknown' and (resource.get('probe') or
-                    (resource.get('monitor') or {}).get('state') == 'sampling')):
+        if resource['status'] not in ['ready', 'online', 'unknown']:
+            return
+        runners = list(self.active_runners(resource))
+        current = time.time()
+        runner_telemetry = None
+        for _, runner in runners:
+            try:
+                telemetry = validate_telemetry(runner['telemetry'], current)
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                continue
+            stamp = telemetry['at']
+            if current-stamp < RUNNER_FRESH_TTL and (runner_telemetry is None or stamp > runner_telemetry['at']):
+                runner_telemetry = telemetry
+        if runner_telemetry:
+            if runner_telemetry['at'] > (resource.get('telemetry') or {}).get('at', 0):
+                record_telemetry(resource, runner_telemetry)
+            if not resource.get('probe'):
+                return
+        else:
+            self.recover_active_probe(resource, runners)
+        if resource['status'] == 'unknown' and not (resource.get('probe') or
+                (resource.get('monitor') or {}).get('state') == 'sampling'):
             return
         probe = resource.get('probe')
         if probe:
@@ -294,39 +364,25 @@ class Markflow:
                     if not line:
                         raise PlatformError('GPU 检查已结束但没有有效遥测')
                     payload = json.loads(line.split('=', 1)[1])
-                    gpus = []
-                    for row in csv.reader(payload['gpus'].splitlines(), skipinitialspace=True):
-                        if len(row) not in [6, 7]:
-                            raise PlatformError('GPU 遥测字段不完整')
-                        temperature = row[6].strip() if len(row) == 7 else 'N/A'
-                        gpus.append({'index': int(row[0]), 'uuid': row[1], 'name': row[2], 'total_mb': float(row[3]), 'used_mb': float(row[4]), 'utilization': float(row[5]), 'temperature_c': None if temperature in ['N/A', '[N/A]', 'Not Supported', '[Not Supported]'] else float(temperature)})
-                    apps = [row for row in csv.reader(payload['apps'].splitlines(), skipinitialspace=True) if len(row) == 2]
-                    stamp = float(payload.get('at', status.get('at', (folder/'output.log').stat().st_mtime)))
-                    if not math.isfinite(stamp) or stamp <= 0 or stamp > time.time()+5:
-                        raise PlatformError('GPU 遥测采样时间无效')
+                    telemetry = parse_smi_telemetry(payload, time.time())
                 except (PlatformError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, csv.Error) as error:
-                    resource.update(status='unknown', probe=None,
-                                    probe_invalid={'at': now(), 'job': probe['job']},
-                                    error='GPU 检查已结束，但遥测输出缺失、损坏或采样时间无效；资源可用性待核查（'+type(error).__name__+'）')
-                    if resource.get('monitor'):
-                        resource['monitor']['state'] = 'retry'
-                    # The receipt resolved this probe: malformed output is not
-                    # timeout evidence authorizing a replacement allocation.
-                    if resource.get('probe_timeout'):
-                        resource['last_probe_timeout'] = resource.pop('probe_timeout')
+                    resource['probe'] = None
+                    if not runner_telemetry:
+                        resource.update(status='unknown', probe_invalid={'at': now(), 'job': probe['job']},
+                                        error='GPU 检查已结束，但遥测输出缺失、损坏或采样时间无效；资源可用性待核查（'+type(error).__name__+'）')
+                        if resource.get('monitor'):
+                            resource['monitor']['state'] = 'retry'
+                        # A malformed receipt resolves the outstanding probe.
+                        if resource.get('probe_timeout'):
+                            resource['last_probe_timeout'] = resource.pop('probe_timeout')
                     return
-                resource.update(status='online', telemetry={'gpus': gpus, 'apps': apps, 'at': stamp, 'host': payload.get('host', '')}, probe=None, probe_checked=time.time())
-                resource.pop('error', None)
-                resource.pop('probe_invalid', None)
-                if stamp >= resource.get('sample_requested_at', 0):
-                    resource.pop('sample_requested_at', None)
-                    resource.pop('monitor', None)
-                if resource.get('probe_timeout'):
-                    resource['last_probe_timeout'] = resource.pop('probe_timeout')
-                resource.setdefault('samples', []).append({'at': stamp, 'utilization': max((g['utilization'] for g in gpus), default=100)})
-                resource['samples'] = [sample for sample in resource['samples'] if stamp-sample['at'] < 420]
+                resource.update(probe=None, probe_checked=time.time())
+                record_telemetry(resource, telemetry)
                 return
             if status.get('state') in ['failed', 'finished']:
+                if runner_telemetry:
+                    resource['probe'] = None
+                    return
                 output = folder/'output.log'
                 timed_out = (status.get('exit_code') == 124 and output.is_file() and
                              'GPUQ_PROBE_TIMEOUT=1' in output.read_text(errors='replace').splitlines())
@@ -337,7 +393,7 @@ class Markflow:
                 if timed_out:
                     resource['probe_timeout'] = {'at': now(), 'job': probe['job']}
                 return
-            if time.time()-probe['at'] > 100:
+            if not runner_telemetry and time.time()-probe['at'] > PROBE_CLAIM_TIMEOUT:
                 # A slow claim is not a failed query. Keep this exact probe so
                 # a late receipt is reconciled instead of submitting duplicates.
                 resource.update(status='unknown',
@@ -346,10 +402,9 @@ class Markflow:
                 resource.setdefault('monitor', {})['state'] = 'waiting'
             return
         # Count from the GPU sample, not when a delayed receipt was consumed.
-        # With a slow platform poll, adding another 30 seconds here made a
-        # healthy allocation repeatedly cross the 90-second freshness limit.
+        # Keep the active delay short enough to catch the next platform poll.
         last_sample = (resource.get('telemetry') or {}).get('at', resource.get('probe_checked', 0))
-        interval = 60 if not active and resource['status'] in ['ready', 'online'] else 10
+        interval = 60 if not active and resource['status'] in ['ready', 'online'] else 2
         if (not resource.get('probe_checked') or time.time()-last_sample >= interval
                 or resource.get('sample_requested_at', 0) > last_sample):
             job = self.submit_job(resource['id'], ['/usr/bin/python3', '-c', PROBE_SCRIPT], self.home)
@@ -376,7 +431,7 @@ class Markflow:
                 errors.append(error)
                 due = []
             # Slow historical notification searches must not serially delay
-            # current GPU samples beyond their 90-second freshness window.
+            # current GPU samples beyond their freshness window.
             with ThreadPoolExecutor(max_workers=4) as pool:
                 notices = [(resource, pool.submit(self.refresh_notice, resource)) for resource in due]
                 for resource, future in notices:
@@ -392,12 +447,10 @@ class Markflow:
             for resource in resources:
                 # A failed notification query must not prevent reading a probe
                 # already completed in shared HOME, or skip other allocations.
-                for refresh in (self.recover_active_probe,
-                                lambda r: self.refresh_probe(r, active=active)):
-                    try:
-                        refresh(resource)
-                    except (PlatformError, OSError, subprocess.SubprocessError) as error:
-                        errors.append(error)
+                try:
+                    self.refresh_probe(resource, active=active)
+                except (PlatformError, OSError, subprocess.SubprocessError) as error:
+                    errors.append(error)
             if errors:
                 # Keep the scheduler fail-closed while publishing any real
                 # samples recovered above; never refresh their GPU timestamp.
@@ -417,7 +470,7 @@ class Markflow:
         required = task['doc']['resources']
         # A known smaller allocation may be insufficient. Unknown or busy usable
         # allocations must be reconciled rather than treated as absent.
-        if any(r['status'] != 'online' or time.time()-r.get('telemetry', {}).get('at', 0)>90 or len([g for g in r.get('telemetry', {}).get('gpus', []) if g['total_mb'] >= memory_mb(required)+reserve_mb(g)]) >= required['gpus'] and r.get('type') == required['type'] for r in unresolved):
+        if any(r['status'] != 'online' or not telemetry_is_fresh(r) or len([g for g in r.get('telemetry', {}).get('gpus', []) if g['total_mb'] >= memory_mb(required)+reserve_mb(g)]) >= required['gpus'] and r.get('type') == required['type'] for r in unresolved):
             return None
         if read_json(self.store.root/'tasks'/task['id']/'run/stop.json',{}).get('digest') == task['digest']:
             return None
@@ -487,13 +540,10 @@ class Markflow:
         # Uncertain submissions above still require reconciliation before reuse.
         for resource in self.resources.values():
             telemetry = resource.get('telemetry', {})
-            if resource['status'] != 'online' or time.time()-telemetry.get('at', 0) > 90 or resource.get('type') != required['type']:
+            if resource['status'] != 'online' or not telemetry_is_fresh(resource) or resource.get('type') != required['type']:
                 continue
             if active:
-                samples = [s for s in resource.get('samples', []) if time.time()-s['at'] < 330]
-                if len(samples) < 5 or samples[-1]['at']-samples[0]['at'] < 270 or any(s['utilization'] >= 30 for s in samples):
-                    continue
-                if any(samples[i+1]['at']-samples[i]['at'] > 90 for i in range(len(samples)-1)):
+                if not sustained_low_utilization(resource.get('samples', []), time.time()):
                     continue
                 if time.time()-max(t['internal'].get('dispatched_at', time.time()) for t in active) < 300:
                     continue
@@ -512,7 +562,7 @@ class Markflow:
             available.sort(key=lambda gpu: gpu['total_mb']-gpu['used_mb'], reverse=True)
             if len(available) >= required['gpus']:
                 return (resource, [g['uuid'] for g in available[:required['gpus']]]), ''
-        if any(r['status'] == 'online' and r.get('type') == required['type'] and time.time()-r.get('telemetry', {}).get('at', 0)<=90 for r in self.resources.values()):
+        if any(r['status'] == 'online' and r.get('type') == required['type'] and telemetry_is_fresh(r) for r in self.resources.values()):
             return None, 'GPU 已就绪；当前空闲显存或并行条件尚不满足任务要求'
         replaceable = {r['id'] for r in self.replacement_candidates(task)}
         for resource in self.resources.values():

@@ -39,7 +39,6 @@ class ProbeRecoveryTests(unittest.TestCase):
                                      updated_at=time.time(), **changes))
 
     def recover(self):
-        self.adapter.recover_active_probe(self.resource)
         self.adapter.refresh_probe(self.resource)
 
     def test_fresh_runner_recovers_only_readonly_probe_and_needs_real_sample(self):
@@ -72,7 +71,7 @@ class ProbeRecoveryTests(unittest.TestCase):
             self.adapter.submit_job.assert_not_called()
 
     def test_pending_probe_is_kept_and_late_receipt_is_consumed_without_duplicates(self):
-        self.resource.update(status='online', probe=dict(job=JOB, at=time.time()-101))
+        self.resource.update(status='online', probe=dict(job=JOB, at=time.time()-181))
         specification = self.adapter.job_folder(REQUEST)/(JOB+'.json')
         atomic_json(specification, dict(argv=['read-only-probe']))
         self.adapter.refresh_probe(self.resource)
