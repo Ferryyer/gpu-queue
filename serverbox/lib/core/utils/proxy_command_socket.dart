@@ -51,7 +51,7 @@ class ProxyCommandSocket implements SSHSocket {
   late final Future<void> _stderrDone;
   late final Future<void> _exitObserved;
   static const _stderrLimit = 2048;
-  List<int> _stderrTail = [];
+  final _stderrTail = <int>[];
   int? _exitCode;
   bool _authenticated = false;
   var _terminating = false;
@@ -67,7 +67,9 @@ class ProxyCommandSocket implements SSHSocket {
   void _captureStderr(List<int> data) {
     if (_authenticated) return;
     if (data.length >= _stderrLimit) {
-      _stderrTail = data.sublist(data.length - _stderrLimit);
+      _stderrTail
+        ..clear()
+        ..addAll(data.skip(data.length - _stderrLimit));
       return;
     }
     final overflow = _stderrTail.length + data.length - _stderrLimit;

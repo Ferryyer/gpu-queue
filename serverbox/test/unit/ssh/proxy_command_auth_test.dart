@@ -20,6 +20,10 @@ import 'package:server_box/data/res/store.dart';
 
 const _denial = r"printf 'Permission denied (publickey).\n' >&2; exit 23";
 const _authError = 'ProxyCommand: Permission denied (publickey).';
+const _largeStderrPreamble = r"""
+  printf '%3072s\nAccess denied.\n' '' >&2
+  IFS= read -r line && [ "$line" = 'release-fixture' ] || exit 1
+""";
 
 Spi _server(String command, {String id = 'proxy-fixture'}) => Spi(
   id: id,
@@ -49,6 +53,20 @@ void main() {
       return client;
     }
 
+    Future<ProxyCommandSocket> connectSocket(String command) async {
+      final socket = await ProxyCommandSocket.connect(
+        command: command,
+        host: 'target.example',
+        port: 22,
+        user: 'fixture',
+        originalHost: 'proxy-fixture',
+        jump: '',
+      );
+      final proxy = socket as ProxyCommandSocket;
+      addTearDown(proxy.close);
+      return proxy;
+    }
+
     test(
       'reports a sanitized gateway denial and no success breadcrumb',
       () async {
@@ -69,6 +87,38 @@ void main() {
           throwsA(_sshError(SSHErrType.auth, equals(_authError))),
         );
         expect(sink.events, ['ssh connect', 'ssh connect failed']);
+      },
+    );
+
+    test('reports a later gateway denial after a large stderr chunk', () async {
+      final socket = await connectSocket('$_largeStderrPreamble\n$_denial');
+      final stdoutDone = socket.stream.drain<void>();
+      await _waitForStderrPreamble(socket);
+      await _releaseProxyFixture(socket);
+      await stdoutDone.timeout(const Duration(seconds: 5));
+      expect(
+        socket.preHandshakeError(),
+        _sshError(SSHErrType.auth, equals(_authError)),
+      );
+    });
+
+    test(
+      'authentication clears a large stderr tail and keeps draining',
+      () async {
+        final socket = await connectSocket(
+          _largeStderrPreamble +
+              r"""
+              printf '%262144s\nAccess denied.\n' '' >&2 &&
+                printf 'forwarded\n'
+            """,
+        );
+        final output = utf8.decoder.bind(socket.stream).join();
+        await _waitForStderrPreamble(socket);
+        socket.markAuthenticated();
+        expect(socket.preHandshakeError(), isNull);
+        await _releaseProxyFixture(socket);
+        expect(await output.timeout(const Duration(seconds: 5)), 'forwarded\n');
+        expect(socket.preHandshakeError(), isNull);
       },
     );
 
@@ -109,15 +159,7 @@ void main() {
     );
 
     test('forwards input and output unchanged', () async {
-      final socket = await ProxyCommandSocket.connect(
-        command: 'exec cat',
-        host: 'target.example',
-        port: 22,
-        user: 'fixture',
-        originalHost: 'proxy-fixture',
-        jump: '',
-      );
-      addTearDown(socket.close);
+      final socket = await connectSocket('exec cat');
       final echo = socket.stream.first;
       socket.sink.add(utf8.encode('synthetic payload\n'));
       await socket.flush();
@@ -239,6 +281,23 @@ void main() {
       expect(droppedDials, 2);
     }, timeout: const Timeout(Duration(minutes: 1)));
   }, skip: !(Platform.isLinux || Platform.isMacOS));
+}
+
+Future<void> _waitForStderrPreamble(ProxyCommandSocket socket) async {
+  // Keep the child blocked until its first write has reached the stderr reader.
+  final timer = Stopwatch()..start();
+  while (socket.preHandshakeError()?.message !=
+      'ProxyCommand: Access denied.') {
+    if (timer.elapsed >= const Duration(seconds: 3)) {
+      fail('ProxyCommand stderr preamble did not arrive');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
+Future<void> _releaseProxyFixture(ProxyCommandSocket socket) async {
+  socket.sink.add(utf8.encode('release-fixture\n'));
+  await socket.flush();
 }
 
 void _drawFrame() {
