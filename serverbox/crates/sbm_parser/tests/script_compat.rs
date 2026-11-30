@@ -935,14 +935,8 @@ fn e2e_unix_status_script_runs() {
     );
 }
 
-/// A command that cannot run says so inside its own segment.
-///
-/// With stderr discarded, a host without `lm-sensors` and a host with no
-/// sensors are the same empty segment, and the page has nothing to tell them
-/// apart with — which is why the status functions send it to stdout instead.
-/// Emptying `PATH` makes every external command missing at once, which also
-/// puts the attribution under test: each complaint has to land in the segment
-/// of the command that made it, not in whichever one happened to be open.
+/// Probe errors stay in their own segments, and a missing optional `sensors`
+/// command leaves an empty segment. Emptying `PATH` exercises both behaviors.
 #[cfg(unix)]
 #[test]
 fn e2e_unix_a_failed_command_speaks_in_its_own_segment() {
@@ -977,14 +971,7 @@ fn e2e_unix_a_failed_command_speaks_in_its_own_segment() {
     // `echo` is a shell builtin, so the branch is still identifiable.
     assert_eq!(map.get("echo").map(String::as_str), Some("__linux"));
 
-    // The wording is the shell's — dash says `not found`, bash with no PATH
-    // says `No such file or directory` — so what is asserted is that the
-    // segment is not empty and names the command that failed.
-    let sensors = map.get("sensors").map(String::as_str).unwrap_or_default();
-    assert!(sensors.contains("sensors"), "sensors: {sensors:?}");
-    // The complaint of the command before it stayed with the command before
-    // it: this segment names one command and no other.
-    assert!(!sensors.contains("diskstats"), "sensors: {sensors:?}");
+    assert!(map.get("sensors").is_none_or(String::is_empty));
 
     // `grep` is quiet about a missing file, and the `uname -n` it falls back
     // to is what complains.

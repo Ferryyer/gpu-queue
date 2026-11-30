@@ -1,7 +1,10 @@
 // Read-only monitoring built on Inspire Queue telemetry; no ServerBox client required.
 export function resourceView(resource, now=Date.now()/1000, connected=true){
  const telemetry=resource.telemetry||{}, at=Number(telemetry.at);
- const fresh=connected&&resource.status==='online'&&Number.isFinite(at)&&at>0&&now-at>=-5&&now-at<90;
+ const ttl=resource.fresh_ttl_s;
+ const maxAge=Number.isFinite(ttl)&&ttl>0?Math.min(300,Math.max(20,ttl)):180;
+ const age=now-at;
+ const fresh=connected&&resource.status==='online'&&Number.isFinite(at)&&at>0&&age>=-5&&age<=maxAge;
  const number=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null;
  return {id:resource.id, status:resource.status, host:telemetry.host||'', at, fresh,
   ownership:({queue:'任务台申请',member:'成员已有申请',unknown:'归属待核查'})[resource.ownership]||'归属待核查',

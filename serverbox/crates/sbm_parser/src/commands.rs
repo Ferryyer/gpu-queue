@@ -164,7 +164,10 @@ pub const LINUX: &[CommandSpec] = &[
         // retain the same command ordering.
         cmd: ":",
     },
-    CommandSpec { key: SENSORS, cmd: "sensors" },
+    CommandSpec {
+        key: SENSORS,
+        cmd: "if command -v sensors >/dev/null 2>&1; then sensors; fi",
+    },
     CommandSpec {
         key: DISK_SMART,
         // Most distros restrict raw ATA/NVMe ioctls to root, and this runs

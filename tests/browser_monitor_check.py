@@ -31,10 +31,12 @@ try:
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
         sample_at = time.time() - 30
+        release_reason = '释放意图已保存；等待平台回收回执'
         def state(route):
             data = route.fetch().json()
+            data['heartbeat']['resource_policy'] = {'release_when_queue_idle': True}
             data['heartbeat']['resources'] = [dict(id='fixture-instance', status='online',
-                ownership='queue', release=dict(state='pending_interface', reason='释放意图已保存；等待平台回收回执'),
+                ownership='queue', release=dict(state='pending_interface', reason=release_reason),
                 telemetry=dict(
                 at=sample_at, host='fixture-gpu-host', gpus=[dict(index=0, name='H100',
                 used_mb=40960, total_mb=81920, utilization=65, temperature_c=61)]))]
@@ -48,7 +50,7 @@ try:
         expect(page.locator('#account-threads')).to_contain_text('fixture-user')
         expect(page.locator('#server-resources')).to_contain_text('61 °C')
         expect(page.locator('#server-resources')).to_contain_text('任务台申请')
-        expect(page.locator('#server-resources')).to_contain_text('释放意图已保存；等待平台回收回执')
+        expect(page.locator('#server-resources')).to_contain_text(release_reason)
         expect(page.locator('#server-resources')).to_contain_text('40.0 / 80.0 GiB')
         expect(page.locator('#memory-value')).to_contain_text('GiB')
         sample_at += 25
@@ -64,10 +66,20 @@ try:
         download.value.save_as(OUT / 'fixture-monitor.json')
         exported = json.loads((OUT / 'fixture-monitor.json').read_text())
         assert len(exported['resources'][0]['history']) == 2
-        sample_at = time.time() - 100
+        sample_at = time.time() - 135
         page.locator('#refresh').click()
-        expect(page.locator('.monitor-status')).to_contain_text('采样过期')
+        expect(page.locator('.monitor-status.fresh')).to_have_text('在线')
+        expect(page.locator('#server-resources')).to_contain_text('61 °C')
+        expect(page.locator('#gpu-value')).to_have_text('65%')
+        sample_at = time.time() - 181
+        page.locator('#refresh').click()
+        expect(page.locator('.monitor-status')).to_have_text('在线 · 采样更新等待中')
         expect(page.locator('#server-resources')).not_to_contain_text('61 °C')
+        expect(page.locator('#gpu-value')).to_have_text('—')
+        expect(page.locator('#resource-policy')).to_be_visible()
+        expect(page.locator('#resource-policy')).to_have_text(release_reason)
+        expect(page.locator('#server-resources')).to_contain_text('任务台申请')
+        expect(page.locator('#server-resources')).to_contain_text(release_reason)
         page.unroute('**/api/state')
         page.route('**/api/state', lambda route: route.abort())
         page.locator('#refresh').click()

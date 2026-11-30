@@ -62,6 +62,10 @@ def atomic_json(path, data):
     os.replace(temp, path)
 
 
+def _valid_fresh_ttl(value):
+    return type(value) in (int, float) and 0 < value < math.inf
+
+
 def latest(root=ROOT):
     registry = root / 'registry.json'
     if registry.exists():
@@ -71,6 +75,7 @@ def latest(root=ROOT):
             value = json.loads(registry.read_text())
             if value.get('schema') != 1 or value.get('source') != 'gpuq':
                 return None
+            registry_ttl = value.get('fresh_ttl_s')
             records = []
             for item in value['resources']:
                 stamp = float(item.get('collected_at', 0))
@@ -85,8 +90,10 @@ def latest(root=ROOT):
                                                    not math.isfinite(number) or number < 0):
                             raise ValueError('Invalid GPU measurement')
                 state = 'ok' if item['status'] == 'online' else item['status']
-                records.append(dict(item, schema=1, source='gpuq', state=state,
-                                    collected_at=stamp))
+                record = dict(item, schema=1, source='gpuq', state=state, collected_at=stamp)
+                if _valid_fresh_ttl(registry_ttl) and not _valid_fresh_ttl(item.get('fresh_ttl_s')):
+                    record['fresh_ttl_s'] = registry_ttl
+                records.append(record)
             return max(records, key=lambda x: (fresh(x), x['state'] not in ('closed', 'failed'),
                                                x['collected_at']), default=None)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -106,7 +113,10 @@ def fresh(data, now=None, max_age=None):
     if not data or data.get('state') != 'ok' or not data.get('gpus'):
         return False
     if max_age is None:
-        max_age = 90 if data.get('source') == 'gpuq' else 20
+        max_age = 20
+        if data.get('source') == 'gpuq':
+            ttl = data.get('fresh_ttl_s')
+            max_age = min(300, max(20, ttl)) if _valid_fresh_ttl(ttl) else 180
     age = (time.time() if now is None else now) - data['collected_at']
     return math.isfinite(age) and -5 <= age <= max_age
 
@@ -115,16 +125,21 @@ def status_text(data, now=None):
     if not data:
         return 'GPU：等待实例采集（暂无有效数据）'
     labels = dict(pending='申请中', ready='实例就绪，等待采样', unknown='连接待核查',
-                  closed='已销毁或回收（平台已确认）', failed='申请或启动失败')
+                  closed='已销毁或回收（平台已确认）', failed='申请或启动失败',
+                  stopped='已停止或数据过期')
     retry_labels = dict(retry='查询断开，自动重连中', waiting='查询超时，自动核查中',
                         reconciling='正在核对原查询回执', sampling='正在重新采样')
+    fallback = labels['stopped']
+    if data.get('source') == 'gpuq':
+        labels['ok'] = '在线 · 采样更新等待中'
+        fallback = labels['unknown']
     if fresh(data, now=now):
         state = '实时'
-    elif data['state'] in ('closed', 'failed'):
+    elif data['state'] in ('closed', 'failed', 'stopped'):
         state = labels[data['state']]
     else:
         state = retry_labels.get((data.get('monitor') or {}).get('state'),
-                                 labels.get(data['state'], '已停止或数据过期'))
+                                 labels.get(data['state'], fallback))
     release = ' · 待释放，尚未确认销毁' if data.get('release_pending') else ''
     request = f' · GPU任务 {data["request"][:8]}'
     if not data.get('collected_at'):
