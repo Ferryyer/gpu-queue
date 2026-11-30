@@ -50,7 +50,7 @@ class MonitoringFixture(unittest.TestCase):
 class MonitoringTests(MonitoringFixture):
     def test_periods_use_actual_sample_time_in_both_ready_and_online(self):
         for status in ['ready', 'online']:
-            for active, age, count in [(False, 59, 0), (False, 60, 1), (True, 9, 0), (True, 10, 1)]:
+            for active, age, count in [(False, 59, 0), (False, 60, 1), (True, 1, 0), (True, 2, 1)]:
                 with self.subTest(status=status, active=active, age=age):
                     resource = dict(self.online(age), status=status)
                     self.adapter.resources = {REQUEST: resource}
@@ -58,7 +58,7 @@ class MonitoringTests(MonitoringFixture):
                     self.adapter.refresh(active=active)
                     self.assertEqual(self.adapter.submit_job.call_count, count)
 
-    def test_idle_to_active_rechecks_ten_second_period_in_same_tick(self):
+    def test_idle_to_active_rechecks_two_second_period_in_same_tick(self):
         resource = self.online(20)
         self.adapter.resources = {REQUEST: resource}
         self.adapter.refresh(active=False)
@@ -78,7 +78,7 @@ class MonitoringTests(MonitoringFixture):
                 self.adapter.submit_job.assert_called_once()
 
     def test_inflight_and_late_receipt_keep_exact_job_and_sample_time(self):
-        resource = dict(self.online(60), probe=dict(job=JOB, at=NOW-101))
+        resource = dict(self.online(60), probe=dict(job=JOB, at=NOW-181))
         self.adapter.resources = {REQUEST: resource}
         spec = self.adapter.job_folder(REQUEST)/(JOB+'.json')
         atomic_json(spec, dict(argv=['read-only-probe']))
@@ -101,9 +101,9 @@ class MonitoringTests(MonitoringFixture):
         self.adapter.submit_job.assert_called_once()
         self.assertTrue(spec.exists())
 
-    def test_selection_keeps_ninety_second_actual_telemetry_boundary(self):
+    def test_selection_uses_180_second_actual_telemetry_boundary(self):
         task = dict(internal={}, doc=dict(resources=dict(type='H卡离线', gpus=1, memory_gb=1)))
-        for age, ready in [(89, True), (90, True), (90.001, False)]:
+        for age, ready in [(179, True), (180, True), (180.001, False)]:
             with self.subTest(age=age):
                 self.adapter.resources = {REQUEST: self.online(age)}
                 selection, _ = self.adapter.select(task, [])
