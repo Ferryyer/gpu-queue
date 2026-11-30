@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:server_box/core/utils/local_file_backend.dart';
 import 'package:server_box/data/model/file/file_backend.dart';
 import 'package:server_box/data/model/file/path_query.dart';
 import 'package:server_box/data/model/file/path_resolver.dart';
@@ -21,6 +23,8 @@ ParsedPathQuery _parse(
 
 FileEntry _file(String name) => FileEntry(name: name, kind: FileKind.file);
 FileEntry _dir(String name) => FileEntry(name: name, kind: FileKind.dir);
+
+enum _BackendFailure { missing, forbidden }
 
 class _Backend implements FileBackend {
   _Backend(this.tree, {bool symlinks = false})
@@ -260,6 +264,39 @@ void main() {
     },
   );
 
+  test('falls back after list and stat throw backend status objects', () async {
+    const parent = '/fixtures/reports';
+    const missing = '$parent/missing';
+    final backend = _Backend({});
+    backend.onList = (path) async {
+      if (path == missing) throw _BackendFailure.missing;
+      expect(path, parent);
+      return [];
+    };
+    backend.onStat = (path) async {
+      expect(path, missing);
+      throw _BackendFailure.missing;
+    };
+
+    final result = await PathResolver(backend)
+        .resolve(_parse('$missing/summary.txt'));
+    expect(result.nearestExistingDir, parent);
+    expect(result.candidates.single.matchKind, PathMatchKind.nearestDir);
+    expect(backend.listed, [missing, parent]);
+    expect(backend.checked, [missing]);
+  });
+
+  test('propagates Dart errors from a backend operation', () async {
+    final error = StateError('Invalid backend state');
+    final backend = _Backend({})..onList = (_) async => throw error;
+    await expectLater(
+      PathResolver(backend).resolve(_parse('reports/summary.txt')),
+      throwsA(same(error)),
+    );
+    expect(backend.listed, ['/fixtures/reports']);
+    expect(backend.checked, isEmpty);
+  });
+
   test('prefers the current directory, then tries up to three distinct history dirs', () async {
     final backend = _Backend({
       _root: [],
@@ -402,20 +439,63 @@ void main() {
     expect(backend.listed, ['/fixtures/src']);
   });
 
-  test('never descends into links in a direct path or fuzzy branch', () async {
-    final backend = _Backend({
-      _root: [const FileEntry(name: 'linked', kind: FileKind.link)],
-      '/fixtures/linked/sub': [_file('private.txt')],
-    }, symlinks: true);
-    final resolver = PathResolver(backend);
-    final result = await resolver.resolve(_parse('linked/sub/private.txt'));
-    expect(result.nearestExistingDir, _root);
-    expect(result.candidates.single.matchKind, PathMatchKind.nearestDir);
-    expect(backend.checked, ['/fixtures/linked']);
-    expect(backend.listed, [_root]);
-    final direct = await resolver.resolve(_parse('linked'));
-    expect(direct.candidates.single.matchKind, PathMatchKind.nearestDir);
-  });
+  test(
+    'lists and caches accessible paths under a restricted ancestor at /',
+    () async {
+      const dir = '/fixtures/restricted/reports';
+      final backend = _Backend({
+        dir: [_file('summary.txt')],
+      }, symlinks: true)..onStat = (_) async => throw _BackendFailure.forbidden;
+      final resolver = PathResolver(backend, directoryCache: {});
+      final query = _parse('$dir/summary.txt', root: '/', current: '/');
+
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final result = await resolver.resolve(query);
+        expect(result.candidates.single.fullPath, '$dir/summary.txt');
+        expect(result.candidates.single.matchKind, PathMatchKind.exactFile);
+      }
+      expect(backend.listed, [dir]);
+      expect(backend.checked, isEmpty);
+    },
+  );
+
+  test('resolves a local file through an explicit symlink at /', () async {
+    final sandbox = await Directory.systemTemp.createTemp('path-resolver-');
+    addTearDown(() => sandbox.delete(recursive: true));
+    final target = await Directory('${sandbox.path}/target').create();
+    await File('${target.path}/summary.txt').writeAsString('fixture');
+    final alias = await Link('${sandbox.path}/alias').create(target.path);
+    final path = '${alias.path}/summary.txt';
+
+    final result = await PathResolver(const LocalFileBackend())
+        .resolve(_parse(path, root: '/', current: '/'));
+    expect(result.candidates.single.fullPath, path);
+    expect(result.candidates.single.matchKind, PathMatchKind.exactFile);
+    expect(result.nearestExistingDir, isNull);
+  }, skip: Platform.isWindows);
+
+  test(
+    'never descends into links under a confined root, including cache hits',
+    () async {
+      final backend = _Backend({
+        _root: [const FileEntry(name: 'linked', kind: FileKind.link)],
+        '/fixtures/linked/sub': [_file('private.txt')],
+      }, symlinks: true);
+      final resolver = PathResolver(
+        backend,
+        directoryCache: {
+          '/fixtures/linked/sub': [_file('private.txt')],
+        },
+      );
+      final result = await resolver.resolve(_parse('linked/sub/private.txt'));
+      expect(result.nearestExistingDir, _root);
+      expect(result.candidates.single.matchKind, PathMatchKind.nearestDir);
+      expect(backend.checked, ['/fixtures/linked']);
+      expect(backend.listed, [_root]);
+      final direct = await resolver.resolve(_parse('linked'));
+      expect(direct.candidates.single.matchKind, PathMatchKind.nearestDir);
+    },
+  );
 
   test('enforces list, depth, and branch limits independently', () async {
     final backend = _Backend({

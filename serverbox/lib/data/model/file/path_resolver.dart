@@ -283,7 +283,11 @@ final class _PathSearch {
       _budgetExhausted = true;
       return null;
     }
-    if (options.backend.traits.symlinks && !await _confirmDirectory(dir)) {
+    // At /, the backend controls which paths it serves. A readable directory
+    // can have an inaccessible or symlinked ancestor.
+    if (query.root != '/' &&
+        options.backend.traits.symlinks &&
+        !await _confirmDirectory(dir)) {
       _listings[dir] = null;
       return null;
     }
@@ -342,15 +346,16 @@ final class _PathSearch {
 
   Future<T?> _request<T>(Future<T?> Function() request) async {
     checkCancellation();
+    T? result;
     try {
-      return await request();
-    } on Exception {
-      // Backends can report absent and unreadable directories as list errors.
-      // Stat can verify an existing ancestor before it is offered as a result.
-      return null;
-    } finally {
-      checkCancellation();
+      result = await request();
+    } on Object catch (error) {
+      if (error is Error || error is _SearchCancelled) rethrow;
+      // Backend status objects can report absent or unreadable paths.
+      // The caller can continue with another probe.
     }
+    checkCancellation();
+    return result;
   }
 
   void checkCancellation() {
