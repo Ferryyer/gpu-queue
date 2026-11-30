@@ -1,0 +1,9 @@
+{
+  "name": "inspire-queue",
+  "description": "Personal SSH-backed GPU job queue, web console, macOS widget, and ServerBox unified workbench Agent Skill.",
+  "version": "2.0.2018",
+  "author": {
+    "name": "Ferryyer"
+  },
+  "skills": ["./skills/inspire-queue"]
+}

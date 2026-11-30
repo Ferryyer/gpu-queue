@@ -1,10 +1,20 @@
 # Inspire Queue
 
+[![skills.sh](https://skills.sh/b/Ferryyer/gpu-queue?style=flat-square)](https://skills.sh/Ferryyer/gpu-queue)
+
 原名 GPU Queue。当前应用、网页和发行包统一使用 Inspire Queue；旧版更新地址、数据目录与仓库地址保留兼容。
 
 个人 GPU 任务台：网页、CPU 调度服务、ServerBox 原生统一工作台与兼容旧版的 macOS 小组件。
 
+> **English Summary**: Personal SSH-backed GPU task queue, web console, macOS native desktop widget, and Flutter/ServerBox unified desktop workbench—enforcing strict submission-vs-approval separation, snapshot digest verification, single-logical-execution guarantees, and integrated SSH/SFTP server monitoring.
+
 本项目采用每位成员独立服务与独立 SSH 身份的方式接入，适用于公司内部已有 Markflow 账号。首次使用需按员工指南配置个人服务；它不是跨组织的通用调度平台。
+
+## 安装 Agent Skill（开发与运维辅助）
+
+```sh
+npx skills add Ferryyer/gpu-queue
+```
 
 ## 统一桌面应用
 
