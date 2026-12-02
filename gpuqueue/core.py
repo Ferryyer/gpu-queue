@@ -159,6 +159,7 @@ def normalize(manifest, source='Codex'):
     if not isinstance(steps, list) or not 1 <= len(steps) <= 50:
         raise ValueError('steps 需要 1–50 个有序步骤')
     normalized_steps = []
+    cpu_only = False
     runtimes = {}
     source_paths = {(project / name).resolve() for name in files}
     for index, raw in enumerate(steps):
@@ -188,8 +189,17 @@ def normalize(manifest, source='Codex'):
             raise ValueError('任务文件不保存凭据；使用本人私有环境配置')
         if any(k in env for k in ['CUDA_VISIBLE_DEVICES', 'GPUQ_OUTPUT_DIR', 'GPUQ_TASK_ID']):
             raise ValueError('GPU 设备与任务目录由执行器指定')
+        executor = raw.get('executor', 'gpu')
+        if executor not in ('gpu', 'cpu') or (executor == 'gpu' and cpu_only) or (executor == 'cpu' and not index):
+            raise ValueError('executor 只能为 gpu 或 cpu，且 CPU 步骤只能放在 GPU 步骤之后')
         validate_step_paths(argv, cwd, project, files, source_paths, index)
-        normalized_steps.append({'name': name or f'步骤 {index + 1}', 'argv': argv, 'cwd': cwd, 'outputs': outputs, 'env': env})
+        step = {'name': name or f'步骤 {index + 1}', 'argv': argv, 'cwd': cwd, 'outputs': outputs, 'env': env}
+        if executor == 'cpu':
+            cpu_only = True
+            step['executor'] = 'cpu'
+        normalized_steps.append(step)
+    if cpu_only and not any(step['outputs'] for step in normalized_steps if step.get('executor') != 'cpu'):
+        raise ValueError('CPU 收尾需要声明 GPU 阶段交接的 outputs')
     document = {'schema_version': 1, 'title': title, 'description': description, 'project': str(project), 'resources': resources, 'steps': normalized_steps, 'files': files, 'inputs': inputs, 'runtimes': list(runtimes.values()), 'submission_key': submission_key, 'runner_sha256': sha(Path(__file__).with_name('runner.py'))}
     digest = document_digest(document)
     return document, digest
@@ -217,6 +227,18 @@ class Store:
         with self.connect() as connection:
             row = connection.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
             return self.decode(row) if row else None
+
+    @classmethod
+    def status_snapshot(cls, root=DEFAULT_ROOT):
+        path = (Path(root)/'queue.sqlite3').resolve()
+        if not path.is_file():
+            return [], {}
+        with contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=30)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute('BEGIN')
+            tasks = [cls.decode(row) for row in connection.execute('SELECT * FROM tasks ORDER BY rowid')]
+            row = connection.execute("SELECT value FROM meta WHERE key = 'resources'").fetchone()
+            return tasks, (json.loads(row[0]) or {}) if row else {}
 
     @staticmethod
     def decode(row):

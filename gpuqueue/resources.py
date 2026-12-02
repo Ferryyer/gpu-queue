@@ -7,6 +7,29 @@ import time
 TERMINAL_RETENTION = 7 * 24 * 60 * 60
 
 
+def gpu_work_pending(task):
+    internal, public = task['internal'], task['public']
+    if public.get('gpu_handoff') == 'artifacts_pending':
+        return True
+    if internal.get('gpu_return'):
+        return False
+    if internal.get('job_uuid'):
+        return True
+    return not internal.get('stop_confirmed') and (
+        public['state'] in {'starting', 'running', 'dispatching', 'execution_unknown', 'stopping', 'blocked'}
+        or internal.get('dispatch') in {'submitting', 'unknown'})
+
+
+def allocation_closure(resource, request):
+    if (not request or resource.get('status') != 'closed'
+            or resource.get('id', request) != request or resource.get('ownership_conflict')):
+        return None
+    evidence = resource.get('closure', {'source': 'recorded_closure', 'request': request})
+    if isinstance(evidence, dict) and evidence.get('request') == request:
+        return evidence
+    return None
+
+
 def terminal_time(value, current):
     """Accept epoch seconds or timezone-aware ISO times, never future evidence."""
     try:

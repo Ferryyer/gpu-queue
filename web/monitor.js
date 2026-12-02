@@ -4,7 +4,9 @@ export function resourceView(resource, now=Date.now()/1000, connected=true){
  const fresh=connected&&resource.status==='online'&&Number.isFinite(at)&&at>0&&now-at>=-5&&now-at<90;
  const number=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0?value:null;
  return {id:resource.id, status:resource.status, host:telemetry.host||'', at, fresh,
+  ownership:({queue:'任务台申请',member:'成员已有申请',unknown:'归属待核查'})[resource.ownership]||'归属待核查',
   releasePending:resource.release?.state==='pending_interface',
+  release:resource.release?.reason||'',
   gpus:(telemetry.gpus||[]).map(gpu=>({name:gpu.name,index:gpu.index,
    utilization:fresh?number(gpu.utilization):null,
    used:fresh?number(gpu.used_mb):null,total:fresh?number(gpu.total_mb):null,

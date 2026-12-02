@@ -181,12 +181,34 @@ def result(folder, plan, marker, state, **extra):
     write(folder/'run/stop-result.json',value)
     return value
 
-def supervise(folder):
+def supervise(folder, *, cpu=False):
     folder, plan = context(folder)
+    run = folder/'run'
+    mode = 'cpu' if cpu else 'supervisor'
+    try:
+        fd = os.open(run/('cpu-supervisor.claim' if cpu else 'gpu-supervisor.claim'),
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return 1
+    os.close(fd)
+    dispatch = read(run/'dispatch.json', {})
+    approval = read(run/'approval.json', {})
+
+    def finish(code):
+        write(run/('cpu-exit.json' if cpu else 'gpu-return.json'), {
+            'task': folder.name, 'digest': plan['digest'], 'request': dispatch.get('request'),
+            'approved_at': approval.get('approved_at'), 'gpu_uuids': approval.get('gpu_uuids'),
+            'at': time.time(), 'exit_code': code,
+        })
+        return code
+
     marker = requested(folder,plan)
     if marker:
-        result(folder,plan,marker,'stopped',mode='supervisor',processes=[]);return 0
+        result(folder,plan,marker,'stopped',mode=mode,processes=[])
+        return finish(0)
     argv = ['/usr/bin/python3','-I',str(folder/'runner.py'),str(folder)]
+    if cpu:
+        argv.append('cpu')
     env = dict(os.environ,GPUQ_TASK_ID=folder.name,GPUQ_OUTPUT_DIR=str(folder/'outputs'))
     process = subprocess.Popen(argv,env=env,start_new_session=True)
     owned = {}
@@ -201,15 +223,16 @@ def supervise(folder):
         if marker or interrupted[0]:
             processes = terminate(folder,owned)
             process.wait(timeout=5)
-            if marker: result(folder,plan,marker,'stopped',mode='supervisor',processes=processes)
-            return 0 if marker else 143
+            if marker:
+                result(folder,plan,marker,'stopped',mode=mode,processes=processes)
+            return finish(0 if marker else 143)
         code = process.poll()
         if code is not None:
             # Task commands are foreground-only; clean up any task-owned children.
             leftovers = {pid:v for pid,v in owned.items() if matches(v)}
             leftovers.update(marked(folder))
             if leftovers: terminate(folder,leftovers)
-            return code
+            return finish(code)
         time.sleep(.5)
 
 def stop_legacy(folder, request_id, job_id, jobs_root=None):
@@ -251,6 +274,7 @@ def main():
     os.umask(0o077)
     mode, folder = sys.argv[1],sys.argv[2]
     if mode == 'supervise': return supervise(folder)
+    if mode == 'cpu': return supervise(folder, cpu=True)
     folder, plan = context(folder)
     marker = requested(folder,plan)
     if not marker: raise StopError('没有匹配的网页停止请求')

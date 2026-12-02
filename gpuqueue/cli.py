@@ -6,7 +6,7 @@ import pwd
 from pathlib import Path
 import sys
 import subprocess
-from .core import Store, HOME, SITE_URL, normalize, read_json
+from .core import DEFAULT_ROOT, Store, HOME, SITE_URL, normalize, read_json
 
 CONFIG_PATH = HOME/'.config/gpuq/connection.json'
 
@@ -65,9 +65,9 @@ def main(argv=None):
             task, created = Store().submit(document, args.source.capitalize() if args.source.lower() == 'claude' else 'Codex')
             print(json.dumps({'ok': True, 'task_id': task['id'], 'created': created, 'state': task['public']['state'], 'url': SITE_URL+'/?task='+task['id'], 'note': '任务已提交，等待本人启动授权。未申请 GPU。'}, ensure_ascii=False))
     elif args.action == 'status':
-        store = Store()
-        tasks = [store.get(args.task_id)] if args.task_id else store.tasks()
-        print(json.dumps([t['public'] for t in tasks if t], ensure_ascii=False, indent=2))
+        from .status import task_status
+        tasks, resources = Store.status_snapshot(DEFAULT_ROOT)
+        print(json.dumps(task_status(tasks, resources, args.task_id), ensure_ascii=False, indent=2))
     elif args.action == 'web':
         from .web import serve as serve_web
         serve_web()
