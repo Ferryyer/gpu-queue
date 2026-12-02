@@ -2,14 +2,42 @@ import argparse
 import fcntl
 import json
 import os
+import pwd
 from pathlib import Path
 import sys
 import subprocess
 from .core import Store, HOME, SITE_URL, normalize, read_json
 
+CONFIG_PATH = HOME/'.config/gpuq/connection.json'
+
+
+def member_config(config_path):
+    info = config_path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError('服务配置必须是本人私有文件，权限 0600')
+    config = json.loads(config_path.read_text())
+    if config['home'] != str(HOME) or config['username'] != pwd.getpwuid(os.getuid()).pw_name:
+        raise ValueError('服务配置的本人身份不匹配')
+    return config
+
+
+def run_chat(args, config):
+    from .chat import ChatStart
+    from .platform import Markflow
+    store = Store()
+    chat = ChatStart(store, config, Markflow(store, config))
+    if args.chat_action == 'prepare':
+        result = chat.prepare(args.task_ids)
+    elif args.chat_action == 'confirm':
+        result = chat.confirm(args.batch_id)
+    else:
+        result = chat.receipt(args.receipt_id)
+    print(json.dumps({'ok': True, **result}, ensure_ascii=False, indent=2))
+
+
 def main(argv=None):
     os.umask(0o077)
-    parser = argparse.ArgumentParser(prog='gpuq', description='准备任务并提交到个人 GPU 任务台。只有网页上的“开始”可以授权执行。')
+    parser = argparse.ArgumentParser(prog='gpuq', description='准备任务并提交到个人 GPU 任务台。执行需要本人明确授权。')
     subs = parser.add_subparsers(dest='action', required=True)
     for name in ['validate', 'submit']:
         sub = subs.add_parser(name)
@@ -19,9 +47,14 @@ def main(argv=None):
     status.add_argument('task_id', nargs='?')
     subs.add_parser('doctor')
     subs.add_parser('auth', help='恢复本人飞书登录并核对任务台成员身份')
+    chat = subs.add_parser('chat', help='准备、核验及查询飞书对话启动授权')
+    chat_actions = chat.add_subparsers(dest='chat_action', required=True)
+    chat_actions.add_parser('prepare', help='列出明确任务及资源预算').add_argument('task_ids', nargs='+')
+    chat_actions.add_parser('confirm', help='核验本人发出的确认消息').add_argument('batch_id')
+    chat_actions.add_parser('receipt', help='按编号查询启动授权回执').add_argument('receipt_id')
     subs.add_parser('web')
     serve = subs.add_parser('serve')
-    serve.add_argument('--config', default=str(HOME/'.config/gpuq/connection.json'))
+    serve.add_argument('--config', default=str(CONFIG_PATH))
     args = parser.parse_args(argv)
     if args.action in ['validate', 'submit']:
         document = json.loads(Path(args.manifest).expanduser().read_text())
@@ -30,7 +63,7 @@ def main(argv=None):
             print(json.dumps({'ok': True, 'digest': digest, 'steps': [s['name'] for s in normalized['steps']], 'resources': normalized['resources'], 'note': '仅 CPU 检查通过，GPU 兼容性在运行时验证；尚未申请或使用 GPU'}, ensure_ascii=False))
         else:
             task, created = Store().submit(document, args.source.capitalize() if args.source.lower() == 'claude' else 'Codex')
-            print(json.dumps({'ok': True, 'task_id': task['id'], 'created': created, 'state': task['public']['state'], 'url': SITE_URL+'/?task='+task['id'], 'note': '任务已提交；等待你在网页点击开始。未申请 GPU。'}, ensure_ascii=False))
+            print(json.dumps({'ok': True, 'task_id': task['id'], 'created': created, 'state': task['public']['state'], 'url': SITE_URL+'/?task='+task['id'], 'note': '任务已提交，等待本人启动授权。未申请 GPU。'}, ensure_ascii=False))
     elif args.action == 'status':
         store = Store()
         tasks = [store.get(args.task_id)] if args.task_id else store.tasks()
@@ -42,14 +75,12 @@ def main(argv=None):
         store = Store()
         print(json.dumps({'site_url': SITE_URL, 'backend': 'local', 'access': 'SSH', 'connection_configured': (HOME/'.config/gpuq/connection.json').is_file(), 'service': read_json(store.root/'service-status.json'), 'task_count': len(store.tasks()), 'gpu_requests_performed': False}, ensure_ascii=False))
     else:
-        config_path = Path(getattr(args, 'config', HOME/'.config/gpuq/connection.json'))
-        if config_path.stat().st_uid != os.getuid() or config_path.stat().st_mode & 0o077:
-            raise ValueError('服务配置必须是本人私有文件，权限 0600')
-        config = json.loads(config_path.read_text())
-        if config['home'] != str(HOME) or config['username'] != __import__('pwd').getpwuid(os.getuid()).pw_name:
-            raise ValueError('服务配置的本人身份不匹配')
-        if args.action == 'auth':
-            from .feishu import SCOPES, FeishuAuthError, command, verify_user
+        config_path = Path(getattr(args, 'config', CONFIG_PATH))
+        config = member_config(config_path)
+        if args.action == 'chat':
+            run_chat(args, config)
+        elif args.action == 'auth':
+            from .feishu import CHAT_SCOPES, SCOPES, FeishuAuthError, command, verify_user
             if not config.get('feishu_open_id'):
                 raise FeishuAuthError('owner_unbound')
             with (config_path.parent/'feishu-login.lock').open('a') as lock:
@@ -57,7 +88,8 @@ def main(argv=None):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     raise ValueError('已有本人授权流程进行中，请回到原终端完成') from None
-                result = subprocess.run(command(config, ['auth', 'login', '--scope', ' '.join(sorted(SCOPES))]),
+                scopes = CHAT_SCOPES if config.get('approval_chat_id') else SCOPES
+                result = subprocess.run(command(config, ['auth', 'login', '--scope', ' '.join(sorted(scopes))]),
                                         cwd=HOME, pass_fds=(lock.fileno(),))
                 if result.returncode:
                     sys.exit(result.returncode)

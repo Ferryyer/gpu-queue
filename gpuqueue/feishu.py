@@ -9,6 +9,7 @@ PROFILE = '众解深算'
 SCOPES = frozenset(('search:message', 'im:message:readonly', 'im:chat:read',
                     'im:message.reactions:read', 'base:form:read', 'base:form:update',
                     'docs:document.media:upload', 'offline_access'))
+CHAT_SCOPES = SCOPES | {'im:message.group_msg:get_as_user'}
 
 MESSAGES = {
     'token_missing': '飞书本人登录凭据缺失',
@@ -18,6 +19,7 @@ MESSAGES = {
     'wrong_identity': '飞书登录身份与任务台绑定的成员不一致',
     'owner_unbound': '任务台尚未配置飞书成员身份，请由维护者核对并绑定',
     'verification_failed': '暂时无法核验飞书本人身份，请检查网关网络和登录状态',
+    'approval_scope': '对话确认需要专用的飞书授权范围，请检查群消息读取权限和多余的授权',
 }
 
 
@@ -48,7 +50,7 @@ def auth_error(error):
     return None
 
 
-def verify_user(config, run):
+def verify_user(config, run, *, chat_approval=False):
     expected = config.get('feishu_open_id')
     if not isinstance(expected, str) or not re.fullmatch(r'ou_[a-zA-Z0-9]+', expected):
         raise FeishuAuthError('owner_unbound')
@@ -68,7 +70,10 @@ def verify_user(config, run):
             raise FeishuAuthError('verification_failed')
         if user.get('openId') != expected:
             raise FeishuAuthError('wrong_identity')
-        if not SCOPES.issubset(user.get('scope', '').split()):
+        scopes = set(user.get('scope', '').split())
+        if not SCOPES.issubset(scopes):
             raise FeishuAuthError('missing_scope')
+        if chat_approval and scopes != CHAT_SCOPES:
+            raise FeishuAuthError('approval_scope')
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError):
         raise FeishuAuthError('verification_failed') from None
