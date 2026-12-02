@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import subprocess
 from .core import DEFAULT_ROOT, Store, HOME, SITE_URL, normalize, read_json
+from .control import Control
 
 CONFIG_PATH = HOME/'.config/gpuq/connection.json'
 
@@ -43,8 +44,16 @@ def main(argv=None):
         sub = subs.add_parser(name)
         sub.add_argument('--manifest', required=True, help='JSON 任务文件')
         sub.add_argument('--source', default='Codex', choices=['Codex', 'Claude', 'codex', 'claude'])
+        if name == 'submit':
+            version = sub.add_mutually_exclusive_group()
+            version.add_argument('--replaces', metavar='TASK_ID', help='替换未启动的草稿')
+            version.add_argument('--retry-of', metavar='TASK_ID', help='为已确认失败的任务提交新的执行版本')
     status = subs.add_parser('status')
     status.add_argument('task_id', nargs='?')
+    withdraw = subs.add_parser('withdraw', help='确认本人未被领取任务的撤单')
+    withdraw.add_argument('task_id')
+    withdraw.add_argument('--digest', required=True, help='gpuq status 返回的完整快照摘要')
+    withdraw.add_argument('--confirmation', required=True, help='gpuq status 的 control_action.token')
     subs.add_parser('doctor')
     subs.add_parser('auth', help='恢复本人飞书登录并核对任务台成员身份')
     chat = subs.add_parser('chat', help='准备、核验及查询飞书对话启动授权')
@@ -62,12 +71,29 @@ def main(argv=None):
             normalized, digest = normalize(document, args.source)
             print(json.dumps({'ok': True, 'digest': digest, 'steps': [s['name'] for s in normalized['steps']], 'resources': normalized['resources'], 'note': '仅 CPU 检查通过，GPU 兼容性在运行时验证；尚未申请或使用 GPU'}, ensure_ascii=False))
         else:
-            task, created = Store().submit(document, args.source.capitalize() if args.source.lower() == 'claude' else 'Codex')
-            print(json.dumps({'ok': True, 'task_id': task['id'], 'created': created, 'state': task['public']['state'], 'url': SITE_URL+'/?task='+task['id'], 'note': '任务已提交，等待本人启动授权。未申请 GPU。'}, ensure_ascii=False))
+            store = Store()
+            task, created = store.submit(document, args.source.capitalize() if args.source.lower() == 'claude' else 'Codex',
+                                         replaces=args.replaces, retry_of=args.retry_of)
+            public = task['public']
+            if args.replaces or args.retry_of:
+                public = next(t for t in Control(store).state(include_deleted=True)['tasks'] if t['id'] == task['id'])
+            summary = {key: public[key] for key in ('previous_task_id', 'version_relation', 'successor_task_id',
+                                                   'latest_task_id', 'latest_ready_id') if key in public}
+            print(json.dumps({'ok': True, 'task_id': task['id'], 'digest': task['digest'], 'created': created,
+                              'state': public['state'], 'url': SITE_URL+'/?task='+task['id'], **summary,
+                              'note': '任务已提交，等待本人启动授权。' if public['state'] == 'ready' else '请查看任务状态。'},
+                             ensure_ascii=False))
     elif args.action == 'status':
         from .status import task_status
         tasks, resources = Store.status_snapshot(DEFAULT_ROOT)
         print(json.dumps(task_status(tasks, resources, args.task_id), ensure_ascii=False, indent=2))
+    elif args.action == 'withdraw':
+        state = Control(Store()).confirm_action(args.task_id, args.digest, 'withdraw', args.confirmation)
+        task = next((t for t in state['tasks'] if t['id'] == args.task_id), {})
+        print(json.dumps({'ok': True, 'task_id': args.task_id, 'state': task.get('state'),
+                          'latest_task_id': task.get('latest_task_id'), 'latest_ready_id': task.get('latest_ready_id'),
+                          'receipt': state['receipt']},
+                         ensure_ascii=False))
     elif args.action == 'web':
         from .web import serve as serve_web
         serve_web()

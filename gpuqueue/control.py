@@ -9,6 +9,7 @@ from .core import Store, canonical, now, atomic_json, read_json, TERMINAL
 
 LIVE = {'ready', 'queued', 'waiting_gpu', 'checking_resources'}
 DELETABLE = {'completed', 'cancelled', 'stopped', 'failed', 'interrupted'}
+RETIRED_DRAFTS = {'superseded', 'withdrawn'}
 STOPPABLE = LIVE | {'dispatching', 'starting', 'running', 'execution_unknown', 'blocked'}
 MAY_EXECUTE = (STOPPABLE - LIVE) | {'stopping'}
 EXCEPTION_STATES = {'failed', 'interrupted'}
@@ -89,39 +90,52 @@ class Control:
     def revision(db):
         return int(db.execute("SELECT value FROM queue_meta WHERE key='revision'").fetchone()[0])
 
-    def _state(self, db, *, include_deleted=False, browser=False):
-        visible = '' if include_deleted else ' WHERE NOT EXISTS (SELECT 1 FROM task_deletions WHERE task_deletions.id=tasks.id)'
-        rows = db.execute('''
-            SELECT tasks.*, controls.approved_at, controls.claimed_at, controls.stop_at,
-                   controls.stopped_at, controls.approval_receipt_id, controls.approval_digest,
-                   COALESCE(controls.position,0) AS position
-            FROM tasks LEFT JOIN controls ON tasks.id=controls.id
-        '''+visible+' ORDER BY position,tasks.rowid').fetchall()
+    @classmethod
+    def task_views(cls, db, snapshots, *, browser=False, existing_tables=None):
+        """Project committed queue state without writing or initializing the database."""
+        def rows(table, *, ordered=False):
+            if existing_tables is not None and table not in existing_tables:
+                return ()
+            return db.execute(f'SELECT * FROM {table}' + (' ORDER BY rowid' if ordered else ''))
+
+        hidden = {row['id'] for row in rows('task_deletions')}
+        versions = {row['id']: row for row in rows('task_versions')}
+        successors = {row['previous_id']: row['id'] for row in versions.values() if row['previous_id']}
+        controls = {row['id']: dict(row) for row in rows('controls')}
         tasks = []
         receipts = {}
         if browser:
-            actor = self.owner()
-            for row in db.execute('SELECT task_id,receipt FROM task_action_receipts ORDER BY rowid'):
+            actor = cls.owner()
+            for row in rows('task_action_receipts', ordered=True):
                 receipts.setdefault(row['task_id'], []).append(json.loads(row['receipt']))
-        for row in rows:
-            task = json.loads(row['public'])
-            internal = json.loads(row['internal'])
-            task.update(digest=row['digest'], approved_at=row['approved_at'], claimed_at=row['claimed_at'], position=row['position'], stop_requested_at=row['stop_at'], stopped_at=row['stopped_at'])
-            if row['approved_at'] and task['state'] == 'ready':
+        for record in snapshots:
+            task_id = record['id']
+            task = dict(record['public'])
+            internal = record['internal']
+            control = controls.get(task_id, {})
+            task.update(id=task_id, digest=record['digest'], approved_at=control.get('approved_at'),
+                        claimed_at=control.get('claimed_at'), position=control.get('position') or 0,
+                        stop_requested_at=control.get('stop_at'), stopped_at=control.get('stopped_at'))
+            if task['approved_at'] and task['state'] == 'ready':
                 task['state'] = 'queued'
-            if row['claimed_at'] and task['state'] in LIVE:
+            if task['claimed_at'] and task['state'] in LIVE:
                 task['state'] = 'dispatching'
-            if row['stop_at'] and task['state'] != 'completed':
+            if task['stop_requested_at'] and task['state'] != 'completed':
                 was_stopping = task['state'] == 'stopping'
                 # Persisted cancellations stay cancelled across scheduler syncs.
-                task['state'] = ('stopped' if row['stopped_at'] else 'stopping'
+                task['state'] = ('stopped' if task['stopped_at'] else 'stopping'
                                  if may_execute(task, internal) else 'cancelled')
                 if task['state'] == 'stopping' and (not was_stopping or not task.get('phase')):
                     task['phase'] = '停止状态待核查：'+task.get('failureReason', '原计算执行状态尚未确认')
-            if row['approval_receipt_id']:
-                task['approval_receipt_id'] = row['approval_receipt_id']
-                task['approval_digest'] = row['approval_digest']
-            if browser:
+            if control.get('approval_receipt_id'):
+                task['approval_receipt_id'] = control['approval_receipt_id']
+                task['approval_digest'] = control.get('approval_digest')
+            version = versions.get(task_id)
+            if version and version['withdrawn_at']:
+                task.update(state='withdrawn', withdrawn_at=version['withdrawn_at'])
+            elif task_id in successors and task['state'] == 'ready':
+                task['state'] = 'superseded'
+            if browser and task_id not in hidden:
                 task['control_receipts'] = [receipt for receipt in receipts.get(task['id'], [])
                                             if receipt['digest'] == task['digest']]
                 snapshot = action_snapshot(task, internal, actor)
@@ -129,6 +143,34 @@ class Control:
                     token = hashlib.sha256(canonical(snapshot).encode()).hexdigest()
                     task['control_action'] = {**snapshot, 'token': token}
             tasks.append(task)
+        if versions:
+            ready = {task['id'] for task in tasks
+                     if task['state'] == 'ready' and task['id'] not in hidden}
+            latest = {}
+            for task in tasks:
+                task_id = task['id']
+                version = versions.get(task_id)
+                if not version and task_id not in successors:
+                    continue
+                trail = []
+                leaf = task_id
+                while leaf in successors and leaf not in latest:
+                    trail.append(leaf)
+                    leaf = successors[leaf]
+                leaf = latest.get(leaf, leaf)
+                latest.update(dict.fromkeys(trail, leaf))
+                task.update(previous_task_id=version['previous_id'] if version else None,
+                            version_relation=version['relation'] if version else None,
+                            successor_task_id=successors.get(task_id), latest_task_id=leaf,
+                            latest_ready_id=leaf if leaf in ready else None)
+        return tasks
+
+    def _state(self, db, *, include_deleted=False, browser=False):
+        visible = '' if include_deleted else ' WHERE NOT EXISTS (SELECT 1 FROM task_deletions WHERE task_deletions.id=tasks.id)'
+        rows = db.execute('SELECT id,digest,public,internal FROM tasks'+visible+' ORDER BY rowid')
+        snapshots = (Store.decode(row, include_doc=False) for row in rows)
+        tasks = self.task_views(db, snapshots, browser=browser)
+        tasks.sort(key=lambda task: task['position'])
         heartbeat = db.execute("SELECT value FROM queue_meta WHERE key='heartbeat'").fetchone()
         heartbeat = json.loads(heartbeat[0]) if heartbeat else None
         resources = {r['id']: r for r in (heartbeat or {}).get('resources', [])}
@@ -158,6 +200,35 @@ class Control:
         if browser:
             capabilities['task_control_receipts'] = True
         return {'revision': self.revision(db), 'tasks': tasks, 'heartbeat': heartbeat, 'capabilities': capabilities}
+
+    @staticmethod
+    def audit_version(db, task_id, action):
+        db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
+        db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)', (task_id, action, now()))
+
+    @staticmethod
+    def _has_execution(internal, task):
+        keys = ('claimed_at', 'request_uuid', 'job_uuid', 'dispatch', 'stop_requested_at')
+        return any(internal.get(key) or task.get(key) for key in keys)
+
+    def check_version_parent(self, db, task_id, relation):
+        task = next((t for t in self._state(db)['tasks'] if t['id'] == task_id), None)
+        if task is None:
+            raise ControlError('原任务不存在或已删除', 404)
+        if task.get('successor_task_id'):
+            raise ControlError(f"这一版已有后续版本。最新版本：{task['latest_task_id']}")
+        internal = json.loads(db.execute('SELECT internal FROM tasks WHERE id=?', (task_id,)).fetchone()[0])
+        if relation == 'revision':
+            self._check_draft(task, internal, allow_withdrawn=True)
+        elif (task['state'] != 'failed' or internal.get('dispatch') in {'submitting', 'unknown'} or
+              internal.get('stop_dispatch') in {'submitting', 'unknown'} or
+              self._has_execution(internal, task) and not internal.get('terminal_reconciled')):
+            raise ControlError('只有执行状态已确认的失败任务可以提交重试')
+
+    def _check_draft(self, task, internal, *, allow_withdrawn=False):
+        if ((task['state'] != 'ready' and not (allow_withdrawn and task['state'] == 'withdrawn')) or
+                task['approved_at'] or internal.get('approved_at') or self._has_execution(internal, task)):
+            raise ControlError('只有未获启动授权且尚未派发的草稿可以撤回或替换')
 
     def _check_delete(self, db, task):
         row = db.execute('SELECT internal FROM tasks WHERE id=?', (task['id'],)).fetchone()
@@ -215,10 +286,10 @@ class Control:
                 tasks.append(task)
             return self._delete_records(db, tasks)
 
-    def state(self):
+    def state(self, *, include_deleted=False):
         with self.store.connect() as db:
             db.execute('BEGIN')
-            return self._state(db, browser=True)
+            return self._state(db, include_deleted=include_deleted, browser=True)
 
     def start(self, task_id, digest):
         with self.store.connect() as db:
@@ -229,6 +300,10 @@ class Control:
                 raise ControlError('任务不存在', 404)
             if task['digest'] != digest:
                 raise ControlError('任务版本已变化，请刷新后查看')
+            if task.get('successor_task_id'):
+                raise ControlError(f"这一版已有后续版本。最新版本：{task['latest_task_id']}")
+            if task['state'] in RETIRED_DRAFTS:
+                raise ControlError('这一版草稿已撤回')
             if task['stop_requested_at']:
                 raise ControlError('这一版任务已请求停止；再次运行请提交新版本')
             if task['approved_at']:
@@ -273,7 +348,8 @@ class Control:
             db.execute('BEGIN IMMEDIATE')
             state = self._state(db)
             task = next((t for t in state['tasks'] if t['id'] == task_id), None)
-            if not task or task['digest'] != digest or not task['approved_at'] or task['stop_requested_at']:
+            if (not task or task['digest'] != digest or not task['approved_at'] or task['stop_requested_at'] or
+                    task.get('successor_task_id') or task['state'] in RETIRED_DRAFTS):
                 raise QueueChanged('尚未获得这一版任务的启动授权')
             if task.get('approval_receipt_id') and task.get('approval_digest') != digest:
                 raise QueueChanged('任务版本与对话授权不匹配')
@@ -307,7 +383,7 @@ class Control:
                 raise ControlError('任务不存在', 404)
             if task['digest'] != digest:
                 raise ControlError('任务版本已变化，请刷新后重试')
-            if task['state'] in TERMINAL - {'blocked'}:
+            if task['state'] in TERMINAL - {'blocked'} or task['state'] in RETIRED_DRAFTS:
                 return state
             at = task['stop_requested_at'] or now()
             if not task['stop_requested_at']:
@@ -357,12 +433,19 @@ class Control:
                 if action == 'close':
                     receipt['evidence'] = evidence
                     db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
+                elif action == 'withdraw' and snapshot['state'] == 'ready':
+                    internal = json.loads(db.execute('SELECT internal FROM tasks WHERE id=?', (task_id,)).fetchone()[0])
+                    self._check_draft(task, internal)
+                    db.execute('INSERT INTO task_versions(id,withdrawn_at) VALUES (?,?) '
+                               'ON CONFLICT(id) DO UPDATE SET withdrawn_at=excluded.withdrawn_at', (task_id, at))
+                    receipt['withdrawn_at'] = at
+                    db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
                 else:
                     self._request_stop(db, task_id, digest, at)
                 db.execute('INSERT INTO task_action_receipts VALUES (?,?,?)', (token, task_id, canonical(receipt)))
                 db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)',
                            (task_id, 'owner_'+action+':'+token, at))
-        if action != 'close':
+        if action != 'close' and not receipt.get('withdrawn_at'):
             ensure_stop_marker(self.store, task_id, digest, receipt['at'])
         return {**self.state(), 'receipt': receipt}
 
@@ -387,10 +470,14 @@ class Control:
                 raise ControlError('迁移记录已导入，拒绝覆盖本地启动授权')
             if db.execute('SELECT COUNT(*) FROM controls').fetchone()[0]:
                 raise ControlError('本地已有启动记录，不能覆盖')
+            versioned = {task['id'] for task in self._state(db, include_deleted=True)['tasks']
+                         if task.get('latest_task_id')}
             for remote in snapshot['tasks']:
                 local = db.execute('SELECT digest FROM tasks WHERE id=?', (remote['id'],)).fetchone()
                 if not local or local['digest'] != remote['digest']:
                     raise ControlError('迁移任务版本不匹配：'+remote['id'])
+                if remote['id'] in versioned and (remote.get('approved_at') or remote.get('claimed_at')):
+                    raise ControlError('不能为版本链中的任务导入启动授权：'+remote['id'])
                 db.execute('INSERT INTO controls(id,approved_at,claimed_at,position) VALUES (?,?,?,?)', (remote['id'], remote.get('approved_at'), remote.get('claimed_at'), remote['position']))
             db.execute("UPDATE queue_meta SET value=? WHERE key='revision'", (str(snapshot['revision']),))
             db.execute("INSERT INTO queue_meta VALUES ('migration',?)", (canonical({'at':now(),'source':'retired-sites'}),))

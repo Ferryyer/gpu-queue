@@ -15,6 +15,8 @@ abstract final class QueuePresentation {
         'stopping': '已请求停止',
         'stopped': '已证实终止',
         'cancelled': '已取消',
+        'superseded': '已被替代',
+        'withdrawn': '已撤回',
         'completed': '已完成',
         'failed': '失败',
         'blocked': '需核查',
@@ -115,13 +117,15 @@ abstract final class QueuePresentation {
   static const attentionStates = {'failed', 'interrupted', 'blocked', 'execution_unknown'};
   static const waitingStates = {'queued', 'waiting_gpu', 'checking_resources', 'dispatching'};
   static const runningStates = {'running', 'starting', 'stopping'};
+  static const retiredDraftStates = {'superseded', 'withdrawn'};
 
   static bool matches(Map<String, dynamic> task, String filter) => switch (filter) {
     'ready' => task['state'] == 'ready',
     'waiting' => waitingStates.contains(task['state']),
     'running' => runningStates.contains(task['state']),
     'failed' => attentionStates.contains(task['state']),
-    'history' => {'completed', 'stopped', 'cancelled', 'failed', 'interrupted'}.contains(task['state']),
+    'history' => retiredDraftStates.contains(task['state']) ||
+        {'completed', 'stopped', 'cancelled', 'failed', 'interrupted'}.contains(task['state']),
     _ => true,
   };
 
@@ -135,6 +139,8 @@ abstract final class QueuePresentation {
     'stopping' => '停止请求已记录，等待执行端确认。停止任务不等于释放 GPU。',
     'completed' => '流程已完成，可查看结果。GPU 是否释放以平台回执为准。',
     'failed' || 'interrupted' => '查看失败步骤与日志，修复后提交新版本，再手动开始。',
+    'superseded' => '原快照已保留。请查看最新版本。',
+    'withdrawn' => '草稿已撤回，原快照已保留。',
     'blocked' || 'execution_unknown' => '先核对申请和执行端状态，避免重复申请或重复运行。',
     'stopped' || 'cancelled' => '这一版已结束；如需再运行，请提交新版本。已有产物保留。',
     _ => '服务返回了尚未识别的状态，请在连接诊断中核对版本并联系维护者。',

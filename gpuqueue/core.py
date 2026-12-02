@@ -212,6 +212,12 @@ class Store:
         with self.connect() as connection:
             connection.execute('CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY,digest TEXT NOT NULL,doc TEXT NOT NULL,public TEXT NOT NULL,internal TEXT NOT NULL)')
             connection.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+            connection.execute("""CREATE TABLE IF NOT EXISTS task_versions (
+                id TEXT PRIMARY KEY REFERENCES tasks(id),
+                previous_id TEXT UNIQUE REFERENCES tasks(id),
+                relation TEXT CHECK (relation IN ('revision','retry')),
+                withdrawn_at TEXT
+            )""")
 
     def connect(self):
         connection = sqlite3.connect(self.root / 'queue.sqlite3', timeout=30)
@@ -230,19 +236,29 @@ class Store:
 
     @classmethod
     def status_snapshot(cls, root=DEFAULT_ROOT):
+        from .control import Control
+
         path = (Path(root)/'queue.sqlite3').resolve()
         if not path.is_file():
             return [], {}
         with contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=30)) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute('BEGIN')
-            tasks = [cls.decode(row) for row in connection.execute('SELECT * FROM tasks ORDER BY rowid')]
+            tasks = [cls.decode(row, include_doc=False) for row in
+                     connection.execute('SELECT id,digest,public,internal FROM tasks ORDER BY rowid')]
+            tables = {row['name'] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            views = {task['id']: task for task in Control.task_views(
+                connection, tasks, browser=True, existing_tables=tables)}
+            for task in tasks:
+                # GPU occupancy uses the raw scheduler records, including deleted history.
+                task['queue_view'] = views[task['id']]
             row = connection.execute("SELECT value FROM meta WHERE key = 'resources'").fetchone()
             return tasks, (json.loads(row[0]) or {}) if row else {}
 
     @staticmethod
-    def decode(row):
-        return {'id': row['id'], 'digest': row['digest'], **{k: json.loads(row[k]) for k in ['doc', 'public', 'internal']}}
+    def decode(row, *, include_doc=True):
+        fields = ('doc', 'public', 'internal') if include_doc else ('public', 'internal')
+        return {'id': row['id'], 'digest': row['digest'], **{key: json.loads(row[key]) for key in fields}}
 
     def save(self, task):
         with self.connect() as connection:
@@ -255,30 +271,71 @@ class Store:
             row = connection.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
             return json.loads(row[0]) if row else None
 
-    def _submitted_task(self, connection, task_id):
+    def _submitted_task(self, connection, task_id, digest):
         # Called inside a write transaction so deletion cannot commit between
         # checking the tombstone and deciding whether submission succeeded.
         row = connection.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not row:
             return None
+        if row['digest'] != digest:
+            raise ValueError('任务 ID 已被另一份快照占用')
         # The CLI can submit before Control has initialized its tables.
         if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_deletions'").fetchone():
             if connection.execute('SELECT 1 FROM task_deletions WHERE id=?', (task_id,)).fetchone():
                 raise ValueError('这一版任务已删除，请修改 submission_key 或清单内容后重新提交')
+        successor = connection.execute('SELECT id FROM task_versions WHERE previous_id=?', (task_id,)).fetchone()
+        if successor:
+            raise ValueError(f'这一版已有后续版本，请用 gpuq status {task_id} 查看版本记录')
+        version = connection.execute('SELECT withdrawn_at FROM task_versions WHERE id=?', (task_id,)).fetchone()
+        if version and version['withdrawn_at']:
+            raise ValueError('这一版草稿已撤回，请用 --replaces 提交修订版')
         return self.decode(row)
 
-    def submit(self, manifest, source='Codex'):
+    @staticmethod
+    def _install_snapshot(staging, folder):
+        try:
+            staging.rename(folder)
+            return False
+        except OSError as error:
+            if error.errno not in {errno.EEXIST, errno.ENOTEMPTY} or not folder.is_dir():
+                raise
+            return True
+
+    @staticmethod
+    def _check_orphan_snapshot(folder, digest):
+        try:
+            plan = read_json(folder / 'manifest.json')
+            run = folder / 'run'
+            valid = (isinstance(plan, dict) and plan.get('digest') == digest
+                     and document_digest(plan.get('doc')) == digest
+                     and not run.is_symlink() and run.is_dir() and not any(run.iterdir()))
+        except (OSError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError('已有任务目录的清单不匹配或 run 目录非空，拒绝复用残留产物')
+
+    def submit(self, manifest, source='Codex', *, replaces=None, retry_of=None):
+        if replaces is not None and retry_of is not None:
+            raise ValueError('--replaces 与 --retry-of 只能指定一个')
         doc, digest = normalize(manifest, source)
+        previous_id = replaces if replaces is not None else retry_of
+        if previous_id is not None:
+            from .control import Control
+            control = Control(self)
+            relation = 'revision' if replaces is not None else 'retry'
+            doc['version_parent'] = {'id': previous_id, 'relation': relation}
+            digest = document_digest(doc)
         task_id = 'GQ-' + digest[:16]
         with self.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
-            existing = self._submitted_task(connection, task_id)
+            existing = self._submitted_task(connection, task_id, digest)
             if existing:
                 return existing, False
+            if previous_id is not None:
+                control.check_version_parent(connection, previous_id, relation)
         folder = self.root / 'tasks' / task_id
         folder.parent.mkdir(exist_ok=True, mode=0o700)
         staging = Path(tempfile.mkdtemp(dir=folder.parent, prefix='.prepare-'))
-        reuse_folder = False
         try:
             for relative, expected in doc['files'].items():
                 target = staging / 'code' / relative
@@ -292,37 +349,27 @@ class Store:
             atomic_json(staging / 'manifest.json', {'digest': digest, 'doc': doc})
             (staging / 'outputs').mkdir(mode=0o700)
             (staging / 'run').mkdir(mode=0o700)
-            try:
-                staging.rename(folder)
-            except OSError as error:
-                # Filesystems report a competing nonempty directory as either
-                # EEXIST or ENOTEMPTY. Let the final transaction decide whether
-                # the winning submission is still visible or has been deleted.
-                if error.errno not in {errno.EEXIST, errno.ENOTEMPTY} or not folder.is_dir():
-                    raise
-                reuse_folder = True
+            reuse_folder = previous_id is None and self._install_snapshot(staging, folder)
+            public = {'id': task_id, 'name': doc['title'], 'description': doc['description'], 'project': Path(doc['project']).name, 'agent': source, 'state': 'ready', 'stage': 0, 'progress': None, 'elapsed': '尚未运行', 'version': digest[:12], 'memory': doc['resources']['memory_gb'], 'resources': doc['resources'], 'steps': [s['name'] for s in doc['steps']], 'step_records': [], 'events': ['代码和配置已固定版本', 'CPU 准备检查通过，等待本人启动授权'], 'created_at': now(), 'checks': ['代码快照已校验', '输入路径已检查', '执行入口已检查', 'GPU 兼容性将在运行时验证']}
+            internal = {'approved_at': None, 'position': 0, 'request_uuid': None, 'job_uuid': None, 'dispatch': None}
+            with self.connect() as connection:
+                connection.execute('BEGIN IMMEDIATE')
+                existing = self._submitted_task(connection, task_id, digest)
+                if existing:
+                    return existing, False
+                if previous_id is not None:
+                    # Recheck approval after copying. A losing revision never
+                    # installs a snapshot or retires the old task.
+                    control.check_version_parent(connection, previous_id, relation)
+                    reuse_folder = self._install_snapshot(staging, folder)
+                if reuse_folder:
+                    self._check_orphan_snapshot(folder, digest)
+                connection.execute('INSERT INTO tasks VALUES (?,?,?,?,?)',
+                                   (task_id, digest, canonical(doc), canonical(public), canonical(internal)))
+                if previous_id is not None:
+                    connection.execute('INSERT INTO task_versions(id,previous_id,relation) VALUES (?,?,?)',
+                                       (task_id, previous_id, relation))
+                    control.audit_version(connection, previous_id, relation+':'+task_id+':'+digest)
+                return {'id': task_id, 'digest': digest, 'doc': doc, 'public': public, 'internal': internal}, True
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-        public = {'id': task_id, 'name': doc['title'], 'description': doc['description'], 'project': Path(doc['project']).name, 'agent': source, 'state': 'ready', 'stage': 0, 'progress': None, 'elapsed': '尚未运行', 'version': digest[:12], 'memory': doc['resources']['memory_gb'], 'resources': doc['resources'], 'steps': [s['name'] for s in doc['steps']], 'step_records': [], 'events': ['代码和配置已固定版本', 'CPU 准备检查通过，等待本人启动授权'], 'created_at': now(), 'checks': ['代码快照已校验', '输入路径已检查', '执行入口已检查', 'GPU 兼容性将在运行时验证']}
-        task = {'id': task_id, 'digest': digest, 'doc': doc, 'public': public, 'internal': {'approved_at': None, 'position': 0, 'request_uuid': None, 'job_uuid': None, 'dispatch': None}}
-        with self.connect() as connection:
-            connection.execute('BEGIN IMMEDIATE')
-            existing = self._submitted_task(connection, task_id)
-            if existing:
-                return existing, False
-            if reuse_folder:
-                # No database winner: only recover a matching, unstarted snapshot.
-                # Keep this check under the write lock so a concurrent submit or
-                # approval cannot register/start it while it is being inspected.
-                try:
-                    plan = read_json(folder / 'manifest.json')
-                    run = folder / 'run'
-                    valid = (isinstance(plan, dict) and plan.get('digest') == digest
-                             and document_digest(plan.get('doc')) == digest
-                             and not run.is_symlink() and run.is_dir() and not any(run.iterdir()))
-                except (OSError, ValueError):
-                    valid = False
-                if not valid:
-                    raise ValueError('已有任务目录的清单不匹配或 run 目录非空，拒绝复用残留产物')
-            inserted = connection.execute('INSERT OR IGNORE INTO tasks VALUES (?,?,?,?,?)', (task_id, digest, canonical(doc), canonical(public), canonical(task['internal'])))
-            return self._submitted_task(connection, task_id), inserted.rowcount == 1

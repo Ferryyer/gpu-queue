@@ -32,7 +32,7 @@ def task_status(tasks, resources, task_id=None):
     for task in tasks:
         if task_id is not None and task_id != task['id']:
             continue
-        internal, public = task['internal'], task['public']
+        internal, public = task['internal'], task.get('queue_view', task['public'])
         request = internal.get('request_uuid') or public.get('request_uuid')
         allocations = [request] if request else []
         if public['state'] in {'queued', 'checking_resources', 'waiting_gpu'}:
