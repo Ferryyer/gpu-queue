@@ -1,4 +1,4 @@
-"""Personal Markflow adapter. No action is called until browser approval exists."""
+"""Personal Markflow adapter. GPU requests require a queue start approval."""
 import csv
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
@@ -472,7 +472,7 @@ class Markflow:
 
     def request(self, task):
         if not task['internal'].get('approved_at'):
-            raise PlatformError('任务未在网页启动')
+            raise PlatformError('任务还没有启动授权')
         if task['internal'].get('job_uuid') or task['internal'].get('dispatch') in ['submitting', 'submitted', 'unknown']:
             return None
         replacements = self.replacement_candidates(task)
@@ -509,7 +509,11 @@ class Markflow:
         atomic_json(folder/'request.json', {'fields': fields})
         release_when_done = bool((self.store.metadata('resource_policy') or {}).get('release_when_queue_idle'))
         replacement = {'prior_requests': replacement_ids, 'request': request_id, 'at': now(), 'reason': '旧 GPU 只读探测超时，按用户偏好补申请一次'} if replacement_ids else None
-        atomic_json(state_file, {'state': 'submitting', 'request': request_id, 'task': task['id'], 'created_at': now(), 'release_when_done': release_when_done, 'authorization': {'source': 'gpuq_browser_start', 'at': task['internal']['approved_at'], 'digest': task['digest']}, 'timeout_replacement': replacement})
+        authorization = {'source': 'gpuq_browser_start', 'at': task['internal']['approved_at'],
+                         'digest': task['digest']}
+        if task['internal'].get('approval_receipt_id'):
+            authorization.update(source='gpuq_chat_start', receipt_id=task['internal']['approval_receipt_id'])
+        atomic_json(state_file, {'state': 'submitting', 'request': request_id, 'task': task['id'], 'created_at': now(), 'release_when_done': release_when_done, 'authorization': authorization, 'timeout_replacement': replacement})
         task['internal']['request_uuid'] = request_id
         task['public']['request_uuid'] = request_id
         if replacement:

@@ -1,4 +1,4 @@
-"""Local queue authority. Browser approvals are separate from scheduler snapshots."""
+"""Local queue authority. Start approvals are separate from scheduler snapshots."""
 import time
 
 from .core import Store, canonical, now, atomic_json, read_json, TERMINAL
@@ -29,9 +29,10 @@ class Control:
     def __init__(self, store=None):
         self.store = store or Store()
         with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS controls (id TEXT PRIMARY KEY REFERENCES tasks(id), approved_at TEXT, claimed_at TEXT, position INTEGER NOT NULL DEFAULT 0)')
             columns = {r[1] for r in db.execute('PRAGMA table_info(controls)')}
-            for column in ['stop_at', 'stopped_at']:
+            for column in ['stop_at', 'stopped_at', 'approval_receipt_id', 'approval_digest']:
                 if column not in columns:
                     db.execute('ALTER TABLE controls ADD COLUMN '+column+' TEXT')
             db.execute('CREATE TABLE IF NOT EXISTS queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
@@ -45,7 +46,12 @@ class Control:
 
     def _state(self, db, *, include_deleted=False):
         visible = '' if include_deleted else ' WHERE NOT EXISTS (SELECT 1 FROM task_deletions WHERE task_deletions.id=tasks.id)'
-        rows = db.execute('SELECT tasks.*, controls.approved_at,controls.claimed_at,controls.stop_at,controls.stopped_at,COALESCE(controls.position,0) AS position FROM tasks LEFT JOIN controls ON tasks.id=controls.id'+visible+' ORDER BY position,tasks.rowid').fetchall()
+        rows = db.execute('''
+            SELECT tasks.*, controls.approved_at, controls.claimed_at, controls.stop_at,
+                   controls.stopped_at, controls.approval_receipt_id, controls.approval_digest,
+                   COALESCE(controls.position,0) AS position
+            FROM tasks LEFT JOIN controls ON tasks.id=controls.id
+        '''+visible+' ORDER BY position,tasks.rowid').fetchall()
         tasks = []
         import json
         for row in rows:
@@ -63,6 +69,9 @@ class Control:
                 if task['state'] == 'stopping' and (not was_stopping or not task.get('phase')):
                     task['phase'] = '停止状态待核查：'+task.get('failureReason', '原计算执行状态尚未确认')
             task.update(digest=row['digest'], approved_at=row['approved_at'], claimed_at=row['claimed_at'], position=row['position'], stop_requested_at=row['stop_at'], stopped_at=row['stopped_at'])
+            if row['approval_receipt_id']:
+                task['approval_receipt_id'] = row['approval_receipt_id']
+                task['approval_digest'] = row['approval_digest']
             tasks.append(task)
         heartbeat = db.execute("SELECT value FROM queue_meta WHERE key='heartbeat'").fetchone()
         heartbeat = json.loads(heartbeat[0]) if heartbeat else None
@@ -169,11 +178,22 @@ class Control:
             if task['state'] != 'ready':
                 raise ControlError('只有准备完成的任务可以启动')
             position = max((t['position'] for t in state['tasks']), default=0) + 1
-            at = now()
-            db.execute('INSERT INTO controls(id,approved_at,position) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET approved_at=excluded.approved_at,position=excluded.position', (task_id, at, position))
-            db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
-            db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)', (task_id, 'browser_start:'+digest, at))
+            self._approve(db, task_id, digest, position, now())
             return self._state(db)
+
+    @staticmethod
+    def _approve(db, task_id, digest, position, at, receipt_id=None):
+        """Write an already validated approval inside the caller's transaction."""
+        db.execute('''
+            INSERT INTO controls(id,approved_at,position,approval_receipt_id,approval_digest)
+            VALUES (?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET approved_at=excluded.approved_at,
+                position=excluded.position, approval_receipt_id=excluded.approval_receipt_id,
+                approval_digest=excluded.approval_digest
+        ''', (task_id, at, position, receipt_id, digest if receipt_id else None))
+        action = 'chat_start:'+digest+':'+receipt_id if receipt_id else 'browser_start:'+digest
+        db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
+        db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)', (task_id, action, at))
 
     def reorder(self, ids, revision):
         if not isinstance(ids, list) or any(not isinstance(i,str) for i in ids) or len(set(ids)) != len(ids):
@@ -196,7 +216,9 @@ class Control:
             state = self._state(db)
             task = next((t for t in state['tasks'] if t['id'] == task_id), None)
             if not task or task['digest'] != digest or not task['approved_at'] or task['stop_requested_at']:
-                raise QueueChanged('尚未获得这一版任务的网页启动授权')
+                raise QueueChanged('尚未获得这一版任务的启动授权')
+            if task.get('approval_receipt_id') and task.get('approval_digest') != digest:
+                raise QueueChanged('任务版本与对话授权不匹配')
             if task['claimed_at']:
                 return {'claimed': True, 'at': task['claimed_at']}
             if state['revision'] != revision:

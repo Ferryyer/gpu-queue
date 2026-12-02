@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import time
-from .core import Store, HOME, DEFAULT_ROOT, SITE_URL, TERMINAL, atomic_json, read_json, canonical, now
+from .core import Store, HOME, DEFAULT_ROOT, SITE_URL, TERMINAL, atomic_json, read_json, canonical, document_digest, now
 from .platform import Markflow, PlatformError
 from .feishu import FeishuAuthError
 from .resources import published_resources
@@ -100,7 +100,14 @@ class Service:
                 local['public']['approved_at'] = remote['approved_at']
                 if local['public']['state'] == 'ready':
                     local['public']['state'] = 'queued'
-                local['public']['events'].append('你在网页点击了开始，授权执行这一版完整流程')
+                receipt_id = remote.get('approval_receipt_id')
+                if receipt_id:
+                    local['internal']['approval_receipt_id'] = receipt_id
+                    local['internal']['approval_digest'] = remote['approval_digest']
+                    local['public']['approval_receipt_id'] = receipt_id
+                    local['public']['events'].append('你在飞书对话确认了这一版任务的启动授权')
+                else:
+                    local['public']['events'].append('你在网页点击了开始，授权执行这一版完整流程')
             if remote.get('claimed_at'):
                 local['internal']['claimed_at'] = remote['claimed_at']
             if remote.get('stopped_at'):
@@ -695,6 +702,10 @@ class Service:
         if not pending:
             return
         task = pending[0]
+        if task['internal'].get('approval_receipt_id') and (
+                task['internal'].get('approval_digest') != task['digest']
+                or document_digest(task['doc']) != task['digest']):
+            raise PlatformError('任务快照或资源预算已变化，无法按原对话授权启动')
         selection, reason = self.platform.select(task, active)
         if selection:
             self.dispatch(task, selection)
@@ -755,7 +766,7 @@ class Service:
                     previous = deepcopy(task)
                     task['public']['phase'] = message if isinstance(error, FeishuAuthError) else 'GPU 申请或状态核查未完成；已暂停新增申请：'+message
                     self.save_if_changed(task, previous)
-        # tick publishes before platform I/O to read browser decisions. Publish
+        # tick publishes before platform I/O to read start decisions. Publish
         # again afterwards so failures and recovered states reach the UI now.
         self.checked_at = now()
         try:
@@ -767,7 +778,7 @@ class Service:
     def serve(self):
         lock = (self.store.root/'service.lock').open('a')
         fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
-        print('GPU queue service started; browser approval is required.', flush=True)
+        print('GPU queue service started; explicit start approval is required.', flush=True)
         while True:
             self.cycle()
             time.sleep(5)
