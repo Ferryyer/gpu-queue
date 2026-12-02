@@ -10,7 +10,7 @@ import time
 from .core import Store, HOME, DEFAULT_ROOT, SITE_URL, TERMINAL, atomic_json, read_json, canonical, document_digest, now
 from .platform import Markflow, PlatformError
 from .feishu import FeishuAuthError
-from .resources import published_resources, terminal_time
+from .resources import allocation_closure, gpu_work_pending, published_resources, terminal_time
 from .runner import verify_handoff_outputs
 
 from .control import Control, QueueChanged, ensure_stop_marker
@@ -32,18 +32,6 @@ def tail(path, limit=8000):
 class RunnerStatusError(ValueError):
     pass
 
-def gpu_work_pending(task):
-    internal, public = task['internal'], task['public']
-    if public.get('gpu_handoff') == 'artifacts_pending':
-        return True
-    if internal.get('gpu_return'):
-        return False
-    if internal.get('job_uuid'):
-        return True
-    return not internal.get('stop_confirmed') and (
-        public['state'] in {'starting', 'running', 'dispatching', 'execution_unknown', 'stopping', 'blocked'}
-        or internal.get('dispatch') in {'submitting', 'unknown'})
-
 def has_cpu_tail(task):
     return any(step.get('executor') == 'cpu' for step in task['doc'].get('steps', []))
 
@@ -62,15 +50,6 @@ def runner_status(path):
 def execution_check(request, job):
     return (f'请在 CPU 运行 mf-gpu status {request}，核对作业 {job}，'
             '并在飞书核查同一申请的回收通知。')
-
-def allocation_closure(resource, request):
-    if (not request or resource.get('status') != 'closed'
-            or resource.get('id', request) != request or resource.get('ownership_conflict')):
-        return None
-    evidence = resource.get('closure', {'source': 'recorded_closure', 'request': request})
-    if isinstance(evidence, dict) and evidence.get('request') == request:
-        return evidence
-    return None
 
 class Service:
     def __init__(self, config, store=None, platform=None):
@@ -811,6 +790,7 @@ class Service:
         internal = task['internal']
         internal.update(request_uuid=resource['id'], dispatch='submitting', argv=argv, dispatched_at=time.time(),
                         gpu_uuids=devices, return_protocol=1)
+        internal['gpu_admission_sample_at'] = (resource.get('telemetry') or {}).get('at')
         task['public'].update(state='dispatching', phase='等待 GPU 执行入口领取任务')
         atomic_json(folder/'run/approval.json', {'digest': task['digest'], 'approved_at': internal['approved_at'], 'gpu_uuids': devices})
         atomic_json(folder/'run/dispatch.json', {'task':task['id'],'digest':task['digest'],'request':resource['id'],'argv':argv})

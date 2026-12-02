@@ -228,6 +228,18 @@ class Store:
             row = connection.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
             return self.decode(row) if row else None
 
+    @classmethod
+    def status_snapshot(cls, root=DEFAULT_ROOT):
+        path = (Path(root)/'queue.sqlite3').resolve()
+        if not path.is_file():
+            return [], {}
+        with contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=30)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute('BEGIN')
+            tasks = [cls.decode(row) for row in connection.execute('SELECT * FROM tasks ORDER BY rowid')]
+            row = connection.execute("SELECT value FROM meta WHERE key = 'resources'").fetchone()
+            return tasks, (json.loads(row[0]) or {}) if row else {}
+
     @staticmethod
     def decode(row):
         return {'id': row['id'], 'digest': row['digest'], **{k: json.loads(row[k]) for k in ['doc', 'public', 'internal']}}

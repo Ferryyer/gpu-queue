@@ -595,24 +595,26 @@ class Markflow:
             if telemetry['at'] <= allocation_returns.get(resource['id'], 0):
                 waiting_reason = '等待设备归还后的新 GPU 采样'
                 continue
+            gpus = telemetry.get('gpus', [])
+            if reserved.intersection(g['uuid'] for g in gpus) and sum(g['uuid'] not in reserved for g in gpus) < required['gpus']:
+                waiting_reason = '等待前序任务归还 GPU；所需设备仍被占用'
+                continue
             if active:
                 if not sustained_low_utilization(resource.get('samples', []), time.time()):
                     continue
                 if time.time()-max(t['internal'].get('dispatched_at', time.time()) for t in active) < 300:
                     continue
             occupied = reserved | {row[0] for row in telemetry.get('apps', [])}
-            stale = {gpu['uuid'] for gpu in telemetry.get('gpus', [])
+            stale = {gpu['uuid'] for gpu in gpus
                      if telemetry['at'] <= device_returns.get(gpu['uuid'], 0)}
             if stale:
                 waiting_reason = '等待设备归还后的新 GPU 采样'
             required_mb = memory_mb(required)
             unavailable = occupied | stale
-            available = [g for g in telemetry.get('gpus', []) if g['uuid'] not in unavailable and g['total_mb']-g['used_mb'] >= required_mb+reserve_mb(g, parallel=bool(active))]
+            available = [g for g in gpus if g['uuid'] not in unavailable and g['total_mb']-g['used_mb'] >= required_mb+reserve_mb(g, parallel=bool(active))]
             available.sort(key=lambda gpu: gpu['total_mb']-gpu['used_mb'], reverse=True)
             if len(available) >= required['gpus']:
                 return (resource, [g['uuid'] for g in available[:required['gpus']]]), ''
-            if reserved.intersection(g['uuid'] for g in telemetry.get('gpus', [])):
-                waiting_reason = '等待前序任务归还 GPU；验证与未标记 CPU 的打包仍占用所分配设备'
         if waiting_reason:
             return None, waiting_reason
         if any(r['status'] == 'online' and r.get('type') == required['type'] and telemetry_is_fresh(r) for r in self.resources.values()):

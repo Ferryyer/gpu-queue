@@ -1,11 +1,15 @@
+from contextlib import redirect_stdout
+import io
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from gpuqueue import cli
 from gpuqueue.core import HOME, Store, atomic_json, read_json
 from gpuqueue.platform import Markflow, TRUSTED_SENDER
 from gpuqueue.service import Service
@@ -76,6 +80,13 @@ class HandoffTests(unittest.TestCase):
     def saved(self, task):
         return self.store.get(task['id'])
 
+    def status(self, task=None):
+        self.adapter.persist()
+        output = io.StringIO()
+        with patch('gpuqueue.cli.DEFAULT_ROOT', self.store.root), redirect_stdout(output):
+            cli.main(['status', *([task['id']] if task else [])])
+        return json.loads(output.getvalue())
+
     def executor_return(self, task):
         internal = self.saved(task)['internal']
         stamp = time.time()
@@ -111,12 +122,23 @@ class HandoffTests(unittest.TestCase):
         self.resource['samples'] = [{'at': stamp-offset, 'utilization': 0} for offset in (300, 240, 180, 120, 60, 0)]
         self.service.tick()
         self.assertIsNone(self.saved(second)['internal']['job_uuid'])
+        blocked = self.status(second)[0]
+        self.assertEqual(blocked['state'], 'waiting_gpu')
+        self.assertIn('仍被占用', blocked['gpu']['reason'])
+        allocation = blocked['gpu']['allocations'][0]
+        self.assertEqual(allocation['ownership'], 'queue')
+        self.assertEqual(allocation['holds'][0]['device_uuids'], DEVICES)
+        self.assertIsNone(blocked['gpu']['admission'])
         atomic_json(folder/'run/status.json', {'state': 'completed', 'stage': 2, 'steps': [],
                                                'started_at': stamp-400, 'updated_at': stamp, 'finished_at': stamp})
         self.platform_exit()
         self.service.tick()
         self.assertIn('归还回执', self.saved(second)['public']['phase'])
         self.assertEqual(self.resource['release']['state'], 'armed')
+        gpu = self.status(second)[0]['gpu']
+        self.assertIn('归还回执', gpu['reason'])
+        self.assertIsNone(gpu['allocations'][0]['executor_receipt'])
+        self.assertIsNone(gpu['allocations'][0]['platform_receipt'])
         self.executor_return(first)
         (self.adapter.job_folder(REQUEST)/'job-a/status.json').unlink()
         self.service.tick()
@@ -131,6 +153,12 @@ class HandoffTests(unittest.TestCase):
         self.service.tick()
         self.assertEqual(self.saved(second)['internal']['gpu_uuids'], DEVICES)
         self.assertLess(self.saved(first)['internal']['gpu_return']['at'], self.saved(second)['internal']['dispatched_at'])
+        _, admitted = self.status()
+        self.assertEqual(admitted['gpu']['admission']['device_uuids'], DEVICES)
+        receipt = admitted['gpu']['allocations'][0]['executor_receipt']
+        self.assertEqual(receipt['task_id'], first['id'])
+        self.assertLess(receipt['at'], admitted['gpu']['admission']['sample_at'])
+        self.assertEqual(self.status({'id': 'GQ-missing'}), [])
         self.adapter.lark.assert_not_called()
 
     def test_cpu_pack_allows_next_approved_gpu_job_during_local_pack(self):
@@ -189,15 +217,27 @@ class HandoffTests(unittest.TestCase):
         self.service.tick()
         self.assertIn('归属待核查', self.saved(candidate)['public']['phase'])
         self.assertNotIn('release', self.resource)
+        gpu = self.status(candidate)[0]['gpu']
+        self.assertIn('归属待核查', gpu['reason'])
+        self.assertEqual(gpu['allocations'][0]['ownership'], 'unknown')
+        self.assertIsNone(gpu['allocations'][0]['release'])
         self.adapter.submit_job.assert_not_called()
+        bound = self.saved(candidate)
+        bound['internal']['request_uuid'] = REQUEST
+        self.store.save(bound)
         self.service.control.stop(candidate['id'], candidate['digest'])
         atomic_json(folder/'request.json', {'fields': {'服务器用户名': 'fixture', '资源类型': 'H卡离线', '卡数': 4}})
         self.adapter.discover()
         self.service.tick()
         self.assertEqual(self.resource['release']['state'], 'pending_interface')
+        waiting = self.task('Waiting')
         self.resource['status'] = 'unknown'
-        self.service.tick()
-        self.assertFalse(self.resource['release']['released'])
+        self.service.sync()
+        missing = self.status(waiting)[0]['gpu']['allocations'][0]
+        self.assertEqual(missing['release']['state'], 'pending_interface')
+        self.assertFalse(missing['release']['released'])
+        self.assertIsNone(missing['platform_receipt'])
+        self.service.control.stop(waiting['id'], waiting['digest'])
         self.adapter.lark = Mock(return_value={'messages': [{
             'sender': {'id': TRUSTED_SENDER}, 'content': f'GPU实例已回收\n申请：{REQUEST}',
         }]})
@@ -205,3 +245,6 @@ class HandoffTests(unittest.TestCase):
         self.service.tick()
         self.assertEqual(self.resource['release']['state'], 'confirmed')
         self.assertTrue(self.resource['release']['released'])
+        confirmed = self.status(candidate)[0]['gpu']['allocations'][0]
+        self.assertEqual(confirmed['platform_receipt']['source'], 'feishu_notice')
+        self.assertTrue(confirmed['release']['released'])
