@@ -287,6 +287,8 @@ class TaskVersionTests(unittest.TestCase):
         old_view = invoke('status', old['id'])[0]
         self.assertEqual(old_view['latest_ready_id'], new['task_id'])
         self.assertEqual(old_view['state'], 'superseded')
+        self.assertEqual(old_view['phase'], '已被替代')
+        self.assertEqual(old_view['phase_updated_at'], self.store.get(new['task_id'])['public']['created_at'])
         self.assertNotIn('control_action', old_view)
         self.assertEqual(old_view['gpu']['allocations'], [])
         token = invoke('status', new['task_id'])[0]['control_action']['token']
@@ -296,6 +298,8 @@ class TaskVersionTests(unittest.TestCase):
         self.assertIsNone(invoke('status', old['id'])[0]['latest_ready_id'])
         new_view = invoke('status', new['task_id'])[0]
         self.assertEqual(new_view['state'], 'withdrawn')
+        self.assertEqual(new_view['phase'], '已撤回')
+        self.assertEqual(new_view['phase_updated_at'], new_view['withdrawn_at'])
         self.assertEqual(new_view['control_receipts'], [result['receipt']])
         self.assertEqual(new_view['gpu']['allocations'], [])
 

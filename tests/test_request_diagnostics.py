@@ -1,13 +1,17 @@
+from contextlib import redirect_stdout
+import io
 import json
+import os
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from gpuqueue.cli import main as cli
 from gpuqueue.control import Control
-from gpuqueue.core import HOME, Store, read_json, atomic_json
+from gpuqueue.core import HOME, Store, read_json, atomic_json, now
 from gpuqueue.feishu import SCOPES, FeishuAuthError, verify_user
 from gpuqueue.platform import Markflow, PlatformError, TRUSTED_SENDER
 from gpuqueue.service import Service
@@ -375,6 +379,111 @@ class RequestDiagnosticsTests(unittest.TestCase):
         self.service.cycle()
         self.assertEqual(len(self.adapter.lark.call_args_list), 2)
         self.assertIn(request, self.control.state()['tasks'][0]['phase'])
+
+    def test_cli_and_web_state_replay_probe_replacement_claim_and_training(self):
+        task = self.task('synthetic training')
+        task_id = task['id']
+        run = self.store.root/'tasks'/task_id/'run'
+        old = self.enable_replacement()
+        old.update(status='ready', probe={'job': 'read-only', 'at': time.time()})
+        self.adapter.begin_task_sampling = Mock()
+
+        def snapshot(state, stage=None):
+            view = self.control.state()['tasks'][0]
+            output = io.StringIO()
+            with patch('gpuqueue.cli.DEFAULT_ROOT', self.store.root), redirect_stdout(output):
+                cli(['status', task_id])
+            [status] = json.loads(output.getvalue())
+            self.assertIn('allocations', status.pop('gpu'))
+            self.assertEqual(status, view)
+            self.assertEqual(view['state'], state)
+            self.assertEqual(view.get('queue_stage'), stage)
+            self.assertTrue(view['phase_updated_at'])
+            return view
+
+        self.service.cycle()
+        self.assertIn('探测已有 GPU', snapshot('waiting_gpu', 'probing')['phase'])
+        old.update(status='unknown', probe_timeout={'at': now(), 'job': 'read-only'})
+        self.store.metadata('resource_policy', {'replace_timed_out_gpu': False})
+        self.service.cycle()
+        self.assertIn('超时', snapshot('waiting_gpu', 'probe_timeout')['phase'])
+        self.store.metadata('resource_policy', {'replace_timed_out_gpu': True})
+
+        def form(argv, **_):
+            if '+form-detail' in argv:
+                self.assertIn('超时', self.store.get(task_id)['public']['phase'])
+                return {'questions': []}
+            self.assertIn('等待平台回执', snapshot('waiting_gpu', 'replacement_submitting')['phase'])
+            return {'record_id': 'synthetic-receipt'}
+
+        self.adapter.lark = Mock(side_effect=form)
+        self.service.cycle()
+        replacement = snapshot('waiting_gpu', 'replacement_submitted')
+        self.assertIn('已补申请一次', replacement['phase'])
+        self.assertEqual(old['status'], 'unknown')
+        self.adapter.resources[replacement['request_uuid']].update(status='online', telemetry={
+            'at': time.time(), 'gpus': [{'uuid': 'GPU-synthetic', 'total_mb': 81920, 'used_mb': 0}], 'apps': [],
+        })
+
+        def submit_compute(*_):
+            self.assertIn('投放回执', snapshot('dispatching', 'compute_receipt')['phase'])
+            return 'compute'
+
+        self.adapter.submit_job = Mock(side_effect=submit_compute)
+        self.service.cycle()
+        self.assertEqual(snapshot('dispatching', 'waiting_claim')['job_uuid'], 'compute')
+        self.service.cycle()
+        self.assertIn('领取', snapshot('dispatching', 'waiting_claim')['phase'])
+
+        begin = time.time()
+        runner = {'state': 'running', 'started_at': begin, 'updated_at': begin, 'stage': 0,
+                  'steps': [{'state': 'running', 'started_at': begin}]}
+        atomic_json(run/'status.json', runner)
+        self.service.cycle()
+        self.assertEqual(snapshot('running')['progress']['source'], 'runner_status')
+        log = run/'step-0.log'
+        log.write_text('checkpoint directory prepared\n')
+        self.service.cycle()
+        fallback = snapshot('running')['progress']
+        self.assertEqual(fallback['source'], 'step_log')
+        self.assertTrue(fallback['updated_at'])
+        log.write_text(' 94%|██████ | 803/850 [00:00<00:01, 4it/s]\r')
+        os.utime(log, (begin+1, begin+1))
+        self.service.cycle()
+        progress = snapshot('running')['progress']
+        self.assertEqual((progress['source'], progress['step'], progress['total_steps']), ('training_log', 803, 850))
+        self.assertNotEqual(progress['updated_at'], fallback['updated_at'])
+        log.write_text('step diagnostics\n' * 500)
+        atomic_json(run/'status.json', dict(runner, state='failed', error='synthetic training error',
+                                             finished_at=begin+2, updated_at=begin+2))
+        self.service.cycle()
+        failed = snapshot('failed')
+        self.assertEqual(failed['phase'], 'synthetic training error')
+        self.assertEqual(failed['progress'], progress)
+        atomic_json(run/'status.json', runner)
+        self.service.cycle()
+        self.assertEqual(snapshot('failed'), failed)
+        self.adapter.submit_job.assert_called_once()
+        self.assertEqual(self.adapter.lark.call_count, 2)
+
+    def test_legacy_failed_task_keeps_its_phase_when_a_live_snapshot_arrives(self):
+        task = self.task('synthetic history')
+        task['internal'].update(dispatch='submitted', job_uuid='compute', request_uuid=REQUEST)
+        task['public'].update(state='failed', phase='等待 GPU 执行入口领取任务', failureReason='synthetic failure',
+                              step_records=[{'state': 'failed', 'finished_at': 1000,
+                                             'log': '{"epoch": 0.95, "step": 803, "total_steps": 850}'}])
+        self.store.save(task)
+        run = self.store.root/'tasks'/task['id']/'run'
+        atomic_json(run/'status.json', {'state': 'running', 'started_at': time.time(), 'updated_at': time.time()})
+        self.adapter.refresh = Mock()
+        self.service.cycle()
+        view = self.control.state()['tasks'][0]
+        self.assertEqual(view['state'], 'failed')
+        self.assertEqual(view['phase'], 'synthetic failure')
+        self.assertEqual(view['progress'], {
+            'source': 'archived_training_log', 'updated_at': '1970-01-01T00:16:40+00:00', 'step_index': 0,
+            'epoch': 0.95, 'step': 803, 'total_steps': 850,
+        })
 
     def test_replacement_budget_survives_restart_and_second_gpu_timeout(self):
         task = self.task()

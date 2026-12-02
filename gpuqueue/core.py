@@ -247,8 +247,9 @@ class Store:
             tasks = [cls.decode(row, include_doc=False) for row in
                      connection.execute('SELECT id,digest,public,internal FROM tasks ORDER BY rowid')]
             tables = {row['name'] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            heartbeat = Control.read_heartbeat(connection) if 'queue_meta' in tables else None
             views = {task['id']: task for task in Control.task_views(
-                connection, tasks, browser=True, existing_tables=tables)}
+                connection, tasks, heartbeat=heartbeat, browser=True, existing_tables=tables)}
             for task in tasks:
                 # GPU occupancy uses the raw scheduler records, including deleted history.
                 task['queue_view'] = views[task['id']]

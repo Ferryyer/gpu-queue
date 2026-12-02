@@ -368,3 +368,22 @@ class ChatStartTests(unittest.TestCase):
             results = invoke('confirm', batch['batch_id'])
             queried = invoke('receipt', results['receipts'][1]['receipt_id'])
             self.assertEqual(queried, {'ok': True, **results['receipts'][1]})
+
+    def test_status_exposes_the_chat_receipt_and_queue_phase_together(self):
+        batch = self.prepare()
+        self.messages = [self.message(batch)]
+        receipt = self.chat.confirm(batch['batch_id'])['receipts'][0]
+        browser = Control(self.store).state()
+        visible = next(task for task in browser['tasks'] if task['id'] == receipt['task_id'])
+        with patch('gpuqueue.cli.DEFAULT_ROOT', self.store.root), redirect_stdout(io.StringIO()) as output:
+            cli.main(['status', receipt['task_id']])
+        [status] = json.loads(output.getvalue())
+        self.assertEqual(status.pop('gpu')['allocations'], [])
+        self.assertEqual(status, visible)
+        self.assertTrue(browser['capabilities']['task_control_receipts'])
+        self.assertEqual(visible['control_action']['action'], 'withdraw')
+        self.assertEqual(visible['approval_receipt_id'], receipt['receipt_id'])
+        self.assertEqual(visible['approval_digest'], self.tasks[0]['digest'])
+        self.assertEqual(visible['state'], 'queued')
+        self.assertEqual(visible['queue_stage'], 'checking_resources')
+        self.assertEqual(visible['phase_updated_at'], visible['approved_at'])

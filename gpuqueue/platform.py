@@ -528,6 +528,8 @@ class Markflow:
         task['public']['request_uuid'] = request_id
         if replacement:
             task['internal']['timeout_replacement'] = replacement
+            task['public'].update(phase='旧 GPU 只读探测超时，正在提交补申请，等待平台回执',
+                                  phase_updated_at=replacement['at'])
             task['public']['events'].append(replacement['reason']+'；不代表旧实例已回收')
         self.store.save(task)
         self.resources[request_id] = {'id': request_id, 'status': 'pending', 'recorded_phase': 'submitting', 'type': resource['type'], 'gpus': resource['gpus'], 'samples': [], 'ownership': 'queue', 'owned_by_gpuq': True, 'release_when_done': release_when_done}
