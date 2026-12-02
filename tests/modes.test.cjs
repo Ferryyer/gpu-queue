@@ -30,24 +30,29 @@ test('widget mode deep links override saved browser mode; invalid modes are igno
  const invalid=setup(null,'?mode=start');assert.equal(invalid.start.disabled,false);
 });
 
-test('blocked detail submits the existing version-bound stop action and keeps the pending reason',async()=>{
+test('blocked detail confirms the displayed attempt and keeps the pending reason',async()=>{
  const s=setup(),calls=[];
  const task={id:'GQ-0000000000000001',digest:'1'.repeat(64),name:'fixture',state:'blocked',stage:0,steps:['first'],step_records:[],events:[],checks:[],resources:{gpus:1},agent:'Codex',failureReason:'原计算回执待核查'};
+ task.control_action={task:task.id,digest:task.digest,state:task.state,action:'stop',token:'a'.repeat(64),
+  attempt:{job:'synthetic-job'},actor:{account:'test-owner'}};
  s.context.fixture=task;
  vm.runInContext('state.tasks=[fixture];state.selected=fixture.id;renderDetail()',s.context);
  assert.match(s.element('#detail').innerHTML,/data-detail-stop=/);
  assert.match(s.element('#detail').innerHTML,/停止任务/);
  s.element('#stop-dialog').showModal=()=>calls.push('dialog');
  s.element('#stop-dialog').close=()=>calls.push('close');
- s.context.fetch=async(path,options)=>{calls.push({path,...options});return {ok:true,json:async()=>({revision:1,tasks:[{...task,state:'stopping',phase:'停止状态待核查：原计算回执缺失'}]})};};
+ s.context.fetch=async(path,options)=>{calls.push({path,...options});return {ok:true,json:async()=>({
+  revision:1,receipt:{outcome:'stop_requested'},
+  tasks:[{...task,control_action:null,state:'stopping',phase:'停止状态待核查：原计算回执缺失'}]
+ })};};
  await vm.runInContext('requestStop(fixture.id);confirmStop()',s.context);
  assert.equal(calls[0],'dialog');
  assert.equal(calls[1].path,'/api/tasks/'+task.id+'/stop');
  assert.equal(calls[1].method,'POST');
- assert.deepEqual(JSON.parse(calls[1].body),{digest:task.digest});
+ assert.deepEqual(JSON.parse(calls[1].body),{digest:task.digest,confirmation:task.control_action.token});
  for(const tab of ['overview','logs','results','events']){
   vm.runInContext(`detailTab='${tab}';renderDetail()`,s.context);
-  assert.match(s.element('#detail').innerHTML,/正在停止/);
+  assert.match(s.element('#detail').innerHTML,/已请求停止/);
   assert.match(s.element('#detail').innerHTML,/停止状态待核查：原计算回执缺失/);
   assert.doesNotMatch(s.element('#detail').innerHTML,/data-detail-stop=/);
  }

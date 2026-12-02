@@ -69,9 +69,10 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(r'/api/tasks/(GQ-[a-f0-9]{16})/start', path)
             if match:
                 return self.reply(self.server.control.start(match[1], data.get('digest')))
-            match = re.fullmatch(r'/api/tasks/(GQ-[a-f0-9]{16})/stop', path)
+            match = re.fullmatch(r'/api/tasks/(GQ-[a-f0-9]{16})/(withdraw|stop|close)', path)
             if match:
-                return self.reply(self.server.control.stop(match[1], data.get('digest')))
+                return self.reply(self.server.control.confirm_action(
+                    match[1], data.get('digest'), match[2], data.get('confirmation'), data.get('evidence')))
             match = re.fullmatch(r'/api/tasks/(GQ-[a-f0-9]{16})/delete', path)
             if match:
                 return self.reply(self.server.control.delete(match[1], data.get('digest')))

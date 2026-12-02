@@ -1,6 +1,7 @@
 """Exercise the exact embedded native bridge against an isolated Unix HTTP service."""
 import base64
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -52,9 +53,12 @@ class NativeTransportTests(unittest.TestCase):
     def test_stop_and_stale_reorder_use_existing_authority(self):
         self.request('/api/tasks/'+self.id+'/start',{'digest':self.digest})
         self.assertEqual(self.request('/api/queue/reorder',{'ids':[self.id],'revision':-1})['status'],409)
-        stopped=self.request('/api/tasks/'+self.id+'/stop',{'digest':self.digest})
+        pending=self.request('/api/state')['body']['tasks'][0]['control_action']
+        stopped=self.request('/api/tasks/'+self.id+'/withdraw',
+                             {'digest':self.digest,'confirmation':pending['token']})
         self.assertEqual(stopped['status'],200)
         self.assertEqual(stopped['body']['tasks'][0]['state'],'cancelled')
+        self.assertEqual(stopped['body']['receipt']['actor']['uid'],os.geteuid())
     def test_delete_and_cleanup_reach_the_private_service(self):
         state = self.request('/api/state')['body']
         self.assertTrue(state['capabilities']['task_delete'])

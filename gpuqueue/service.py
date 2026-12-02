@@ -644,7 +644,10 @@ class Service:
                 if public['state'] == 'completed':
                     self.save_if_changed(task, previous)
                     return
-            self.control.confirm_stop(task['id'],task['digest'])
+            self.control.confirm_stop(
+                task['id'], task['digest'], stop_at=internal['stop_requested_at'],
+                evidence={'source': 'allocation_closed' if allocation_closed else 'process_exit',
+                          'request': request, 'job': job})
             internal['stop_confirmed'] = True
             internal['terminal_reconciled'] = True
             public.update(state='stopped',phase='任务已停止，已有产物保留')
@@ -663,7 +666,9 @@ class Service:
             reason = public.get('failureReason', '执行状态待核查')
             self.stop_pending(task, '停止状态待核查：正在核对原计算任务回执，停止请求已保存；'+reason, previous)
             return
-        if original_request != request or internal.get('stop_request_uuid', request) != request:
+        stop_argv = internal.get('stop_argv')
+        if (original_request != request or internal.get('stop_request_uuid', request) != request or
+                stop_argv and (not isinstance(stop_argv, list) or stop_argv[-1] != job)):
             self.stop_pending(task, '原计算投放记录与任务版本不匹配，停止状态待核查', previous)
             return
         if 'supervise' in internal.get('argv',[]) and not internal.get('stop_dispatch'):

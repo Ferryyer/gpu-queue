@@ -7,6 +7,15 @@ void main() {
     expect(QueueProtocol.command('/api/state'), contains('python3 -c'));
     expect(QueueProtocol.command('/api/tasks/cleanup', {'ids': [], 'revision': 0}), contains('python3 -c'));
     expect(QueueProtocol.command('/api/tasks/GQ-0000000000000001/delete', {'digest': 'a'}), contains('python3 -c'));
+    for (final action in ['withdraw', 'stop', 'close']) {
+      expect(
+        QueueProtocol.command('/api/tasks/GQ-0000000000000001/$action', {
+          'digest': 'fixture',
+          'confirmation': 'snapshot',
+        }),
+        contains('python3 -c'),
+      );
+    }
     for (final path in [
       '/api/worker/claim',
       '/api/tasks/GQ-0000000000000001/start; rm',

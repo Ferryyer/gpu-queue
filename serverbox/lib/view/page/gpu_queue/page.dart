@@ -242,38 +242,87 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     }
   }
 
-  Future<void> _act(
+  Future<void> _start(
     QueueSession queue,
     Map<String, dynamic> task,
-    String action,
   ) async {
-    if (action == 'stop') {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('停止这个任务？'),
-          content: Text(
-            '${task['name']}\n\n结束当前步骤和子进程，后续步骤不再执行，已有产物保留。停止不等于释放 GPU；再次执行需要提交新版本并重新授权。',
+    try {
+      await queue.action('/api/tasks/${task['id']}/start', {
+        'digest': task['digest'],
+      });
+      _message('已保存这一版的启动授权');
+    } catch (e) {
+      _message(e);
+    }
+  }
+
+  Future<void> _confirmControl(
+    QueueSession queue,
+    Map<String, dynamic> task,
+    Map snapshot,
+    String label,
+  ) async {
+    final action = snapshot['action'];
+    final destination = queue.identity();
+    final attempt = snapshot['attempt'] as Map;
+    final actor = snapshot['actor'] as Map;
+    final execution = attempt['job'] ?? attempt['request'] ?? attempt['claimed_at'] ?? '尚未领取';
+    final description = switch (action) {
+      'withdraw' => '任务将移出执行队列。已提交的 GPU 申请仍按平台状态处理。',
+      'stop' => '服务器将请求停止这一执行尝试并核查退出。已写入的日志和产物保留。',
+      _ => '记录已核实的结果和依据，保留任务状态、日志和产物。',
+    };
+    var evidence = '';
+    final confirmed = await showDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: Text('$label？'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${task['name']}\n${snapshot['task']} · ${QueuePresentation.version(task)}'),
+                Text('${QueuePresentation.taskStatus(snapshot['state'])} · 执行 $execution'),
+                Text('确认账号 ${actor['account']}'),
+                const SizedBox(height: 12),
+                Text(description),
+                if (action == 'close')
+                  TextField(
+                    decoration: const InputDecoration(labelText: '核查依据'),
+                    maxLength: 500,
+                    minLines: 2,
+                    maxLines: 4,
+                    onChanged: (value) => update(() => evidence = value.trim()),
+                  ),
+              ],
+            ),
           ),
           actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('保留任务'),
-            ),
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
             FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('确认停止'),
+              onPressed: action == 'close' && evidence.isEmpty
+                  ? null : () => Navigator.pop(context, evidence),
+              child: Text('确认$label'),
             ),
           ],
         ),
-      );
-      if (confirmed != true || !mounted) return;
-    }
+      ),
+    );
+    if (confirmed == null || !mounted) return;
     try {
-      await queue.action('/api/tasks/${task['id']}/$action', {
-        'digest': task['digest'],
+      if (destination != queue.identity()) throw StateError('服务器配置已变化，请重新确认');
+      await queue.action('/api/tasks/${snapshot['task']}/$action', {
+        'digest': snapshot['digest'],
+        'confirmation': snapshot['token'],
+        if (action == 'close') 'evidence': confirmed,
       });
-      _message(action == 'start' ? '已保存这一版的启动授权' : '停止请求已保存，等待服务器确认');
+      _message(switch (action) {
+        'withdraw' => '撤单已确认',
+        'stop' => '已记录停止请求，等待执行端确认',
+        _ => '异常已结案',
+      });
     } catch (e) {
       _message(e);
     }
@@ -793,7 +842,8 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                             itemCount: tasks.length,
                                             itemBuilder: (context, index) {
                                               final current = tasks[index];
-                                              final ended = _ended.contains(current['state']) ||
+                                              final ended = (_ended.contains(current['state']) &&
+                                                  current['control_action']?['action'] != 'stop') ||
                                                   (current['state'] == 'ready' && current['approved_at'] == null && current['claimed_at'] == null);
                                               return QueueSwipeDelete(
                                                 key: ValueKey(current['id']),
@@ -827,10 +877,9 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                                                               .loading &&
                                                                           !queue
                                                                               .auto
-                                                                      ? () => _act(
+                                                                      ? () => _start(
                                                                           queue,
                                                                           current,
-                                                                          'start',
                                                                         )
                                                                       : null,
                                                                   child:
@@ -979,6 +1028,9 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         .where((r) => r['id'] == QueueTarget.instance(task))
         .firstOrNull;
     final enabled = queue.connected && !queue.acting && !queue.loading;
+    final control = task['control_action'];
+    final controlLabel = control is Map ? QueuePresentation.controlLabels[control['action']] : null;
+    final receipts = (task['control_receipts'] as List? ?? []).whereType<Map>();
     final steps = (task['step_records'] as List? ?? [])
         .cast<Map<String, dynamic>>();
     final names = task['steps'] as List? ?? [];
@@ -1028,18 +1080,16 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                   if (task['state'] == 'ready')
                     FilledButton(
                       onPressed: enabled && !queue.auto
-                          ? () => _act(queue, task, 'start')
+                          ? () => _start(queue, task)
                           : null,
                       child: const Text('开始这一版任务'),
                     ),
-                  if (!_ended.contains(task['state']))
+                  if (control is Map && controlLabel != null)
                     OutlinedButton(
-                      onPressed: enabled && task['state'] != 'stopping'
-                          ? () => _act(queue, task, 'stop')
+                      onPressed: enabled
+                          ? () => _confirmControl(queue, task, control, controlLabel)
                           : null,
-                      child: Text(
-                        task['state'] == 'stopping' ? '等待停止确认…' : '停止任务',
-                      ),
+                      child: Text(controlLabel),
                     ),
                   if (_reorderable(task)) ...[
                     IconButton(
@@ -1066,6 +1116,9 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                 ),
               if (task['phase'] != null && !_ended.contains(task['state']))
                 Text('${task['phase']}'),
+              if (queue.snapshot['capabilities']?['task_control_receipts'] != true &&
+                  !_ended.contains(task['state']))
+                const Text('撤单与停止确认需要更新个人任务服务。'),
               const Divider(height: 32),
               SelectableText(
                 'GPU 实例：${QueueTarget.instance(task) ?? '尚未分配'}\n服务器：${target?.name ?? '尚未关联服务器'}\n工作目录：${directory ?? '等待执行端提供'}',
@@ -1133,6 +1186,16 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                 ),
               const SizedBox(height: 24),
               Text('准备检查与事件', style: Theme.of(context).textTheme.titleLarge),
+              for (final receipt in receipts)
+                SelectableText([
+                  QueuePresentation.controlOutcomes[receipt['outcome']],
+                  receipt['actor']?['account'],
+                  receipt['at'],
+                  receipt['attempt']?['job'],
+                  receipt['evidence'],
+                ].whereType<String>().join(' · ')),
+              if (task['state'] == 'stopped' && task['stopped_at'] != null)
+                SelectableText('已证实终止 · ${task['stopped_at']}'),
               for (final line in [
                 ...(task['checks'] as List? ?? []),
                 ...(task['events'] as List? ?? []),

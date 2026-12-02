@@ -10,6 +10,7 @@ import subprocess
 import time
 import uuid
 from .core import HOME, atomic_json, read_json, now
+from .control import unresolved_exception
 from .feishu import FeishuAuthError, PlatformError, auth_error, command, verify_user
 from .runner import parse_smi_telemetry, validate_telemetry
 from .serverbox import FRESH_TTL_S, publish as publish_serverbox
@@ -554,11 +555,12 @@ class Markflow:
         required = task['doc']['resources']
         if any(t['public'].get('gpu_handoff') == 'artifacts_pending' for t in active):
             return None, '等待核验前序任务的共享产物；暂不交接 GPU'
-        if any(t['public'].get('gpu_handoff') == 'awaiting_receipt' for t in active):
-            return None, '等待前序任务的 GPU 设备归还回执；暂不投放'
         if any(t['public']['state'] in ['execution_unknown', 'stopping', 'blocked']
+               or unresolved_exception(t['public']['state'], t['internal'])
                or t['internal'].get('dispatch') in ['submitting', 'unknown'] for t in active):
             return None, '原任务执行状态待核查，暂不增加并行'
+        if any(t['public'].get('gpu_handoff') == 'awaiting_receipt' for t in active):
+            return None, '等待前序任务的 GPU 设备归还回执；暂不投放'
         for resource in self.resources.values():
             if resource['status'] not in ['closed', 'failed'] and resource.get('recorded_phase') in ['submitting', 'submission_unknown']:
                 return None, f"申请 {resource['id']} 的提交回执待核查；已暂停新增申请，避免重复提交"
