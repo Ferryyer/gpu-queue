@@ -81,6 +81,14 @@ gpuq doctor
 
 `gpuq status <任务编号>` 仍输出任务 JSON 数组。新增的 `gpu.reason` 来自队列记录，`gpu.admission` 记录调度放行时使用的设备 UUID 和采样时间。`gpu.allocations` 显示当前关联申请与等待任务可见的在途资源，以及队列占用、归属、最后一份执行器回执、释放意图和平台回收回执。字段为 `null` 时表示队列尚无相应证据。查看状态只读取已有记录。
 
+### 在已批准的任务内运行限时预检
+
+通过 `gpuq-submit` 准备任务时，可在清单中设置 `schema_version: 2` 并添加顶层 `smoke`，参照 [两卡任务模板](../examples/smoke.task.template.json)。预检命令由任务提供，沿用 `steps` 的 `argv`、`cwd`、`env` 和 `outputs` 字段，并随代码一同固定。本人在网页点击“开始”或在飞书对话确认后，预检在 GPU 阶段的开头执行，与后续 GPU 步骤共用同一次投放、已批准的卡和预计时长。准备阶段可在 CPU 使用 `gpuq validate`。`timeout_seconds` 默认为 60 秒，可设为 1–120 秒，覆盖预检中所有 rank 的启动和检查。仅识别版本 1 的旧版 `gpuq` 会拒绝版本 2 的清单。
+
+预检命令会按已批准的设备顺序为每张卡启动一个前台进程，传入 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`LOCAL_WORLD_SIZE`，以及同一节点的临时目录 `GPUQ_SMOKE_DIR`。使用与正式负载相同的 CUDA Python 环境，将 `LOCAL_RANK` 用作 `CUDA_VISIBLE_DEVICES` 中的逻辑索引。附带的 [PyTorch 样例](../examples/gpu_smoke.py) 验证 CUDA 设备与张量、生成并读回合成微型缓存，多卡时执行一次 NCCL `all_reduce` 并检查结果。接入项目时可在缓存阶段调用正式代码的小样本入口，并把临时数据写入 `GPUQ_SMOKE_DIR`。所有 rank 成功退出且声明的输出齐全后，执行器才进入正式步骤。某个 rank 失败或达到时限时，执行器终止本次预检的进程组，不重新投放或申请卡。用 `gpuq status <任务编号>` 查看 `failureReason` 和 `step_records` 中的日志，定位首个检测到的失败 rank 或超时阶段。
+
+有 CPU 收尾时，仍须在 GPU 阶段声明用于交接的 `outputs`。预检声明的输出也会参与交接核验。GPU 阶段成功、执行器退还设备并且交接产物通过核验后，队列才启动 CPU 收尾。
+
 ## 服务与数据
 
 ### 已点击开始却没有新申请
