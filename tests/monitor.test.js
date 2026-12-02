@@ -21,6 +21,14 @@ test('polling the same sample does not fabricate trend points',()=>{
  history.update([],3001);assert.equal(history.samples.size,0);
 });
 test('release intent remains distinct from closed lifecycle',()=>{
- const value=resource();value.release={state:'pending_interface'};const view=resourceView(value,1001);
- assert.equal(view.releasePending,true);assert.equal(view.status,'online');
+ const value=resource();value.ownership='queue';
+ value.release={state:'pending_interface',reason:'等待平台回收回执'};
+ const pending=resourceView(value,1001);
+ assert.equal(pending.releasePending,true);assert.equal(pending.status,'online');
+ assert.equal(pending.ownership,'任务台申请');assert.equal(pending.release,'等待平台回收回执');
+ value.release={state:'confirmed',reason:'平台已确认回收该实例'};value.status='closed';
+ const closed=resourceView(value,1001);
+ assert.equal(closed.releasePending,false);assert.equal(closed.status,'closed');
+ assert.equal(closed.release,'平台已确认回收该实例');
+ assert.equal(resourceView(resource(),1001).ownership,'归属待核查');
 });

@@ -165,20 +165,27 @@ class Markflow:
         if not internal.get('approved_at') or internal.get('timeout_replacement') or internal.get('job_uuid') or internal.get('dispatch') in ['submitting', 'submitted', 'unknown']:
             return []
         return [r for r in self.resources.values() if self.probe_timed_out(r)
+                and r.get('ownership') != 'unknown'
                 and r.get('recorded_phase') not in ['submitting', 'submission_unknown']
                 and (r.get('ready_message') or r.get('ready_notice_consumed') or r.get('telemetry'))]
 
     def discover(self):
         base = self.home / '.local/state/markflow-gpu-requests'
+        for resource in self.resources.values():
+            resource['ownership'] = 'unknown'
         for folder in sorted(base.iterdir() if base.exists() else []):
             try:
                 request_id = str(uuid.UUID(folder.name))
                 document = read_json(folder/'request.json', {})
                 local = read_json(folder/'state.json', {})
                 fields = document.get('fields', {})
-                if not fields or fields.get('服务器用户名') != self.config['username']:
+                if not isinstance(fields, dict) or not isinstance(local, dict):
                     continue
-                if local.get('state') == 'closed' and local.get('request', request_id) != request_id:
+                if (not fields or fields.get('服务器用户名') != self.config['username']
+                        or fields.get('申请标识', request_id) != request_id
+                        or local.get('request', request_id) != request_id):
+                    if request_id in self.resources:
+                        self.resources[request_id]['ownership_conflict'] = True
                     continue
                 if local.get('state') in ['submitting', 'submission_unknown']:
                     receipt = read_json(folder/'receipt.json', {})
@@ -188,6 +195,8 @@ class Markflow:
                 initial = 'pending' if local.get('state') in ['submitted', 'submitting', 'queued', 'submission_unknown'] else 'unknown'
                 resource = self.resources.setdefault(request_id, {'id': request_id, 'status': initial, 'samples': []})
                 resource.update(type=fields.get('资源类型'), gpus=fields.get('卡数'), purpose=fields.get('用途', '')[:180])
+                resource['ownership'] = 'queue' if resource.get('owned_by_gpuq') is True else 'member'
+                resource.pop('ownership_conflict', None)
                 if local.get('state') in ['closed', 'failed', 'rejected', 'cancelled'] and resource['status'] != 'closed':
                     resource['status'] = 'closed' if local.get('state') == 'closed' else 'failed'
                     if resource['status'] == 'closed':
@@ -341,7 +350,7 @@ class Markflow:
             return
 
     def refresh_probe(self, resource, *, active=True):
-        if resource['status'] not in ['ready', 'online', 'unknown']:
+        if resource.get('ownership_conflict') or resource['status'] not in ['ready', 'online', 'unknown']:
             return
         runners = list(self.active_runners(resource))
         current = time.time()
@@ -481,7 +490,7 @@ class Markflow:
         required = task['doc']['resources']
         # A known smaller allocation may be insufficient. Unknown or busy usable
         # allocations must be reconciled rather than treated as absent.
-        if any(r['status'] != 'online' or not telemetry_is_fresh(r) or len([g for g in r.get('telemetry', {}).get('gpus', []) if g['total_mb'] >= memory_mb(required)+reserve_mb(g)]) >= required['gpus'] and r.get('type') == required['type'] for r in unresolved):
+        if any(r['status'] != 'online' or r.get('ownership') == 'unknown' or not telemetry_is_fresh(r) or len([g for g in r.get('telemetry', {}).get('gpus', []) if g['total_mb'] >= memory_mb(required)+reserve_mb(g)]) >= required['gpus'] and r.get('type') == required['type'] for r in unresolved):
             return None
         if read_json(self.store.root/'tasks'/task['id']/'run/stop.json',{}).get('digest') == task['digest']:
             return None
@@ -520,7 +529,7 @@ class Markflow:
             task['internal']['timeout_replacement'] = replacement
             task['public']['events'].append(replacement['reason']+'；不代表旧实例已回收')
         self.store.save(task)
-        self.resources[request_id] = {'id': request_id, 'status': 'pending', 'recorded_phase': 'submitting', 'type': resource['type'], 'gpus': resource['gpus'], 'samples': [], 'owned_by_gpuq': True, 'release_when_done': release_when_done}
+        self.resources[request_id] = {'id': request_id, 'status': 'pending', 'recorded_phase': 'submitting', 'type': resource['type'], 'gpus': resource['gpus'], 'samples': [], 'ownership': 'queue', 'owned_by_gpuq': True, 'release_when_done': release_when_done}
         self.persist()
         try:
             relative = str((folder/'request.json').relative_to(self.home))
@@ -543,6 +552,10 @@ class Markflow:
 
     def select(self, task, active):
         required = task['doc']['resources']
+        if any(t['public'].get('gpu_handoff') == 'artifacts_pending' for t in active):
+            return None, '等待核验前序任务的共享产物；暂不交接 GPU'
+        if any(t['public'].get('gpu_handoff') == 'awaiting_receipt' for t in active):
+            return None, '等待前序任务的 GPU 设备归还回执；暂不投放'
         if any(t['public']['state'] in ['execution_unknown', 'stopping', 'blocked']
                or t['internal'].get('dispatch') in ['submitting', 'unknown'] for t in active):
             return None, '原任务执行状态待核查，暂不增加并行'
@@ -551,32 +564,57 @@ class Markflow:
                 return None, f"申请 {resource['id']} 的提交回执待核查；已暂停新增申请，避免重复提交"
         if active and (len(active) >= 2 or required['memory_gb'] is None or any(t['doc']['resources']['memory_gb'] is None for t in active)):
             return None, '默认顺序执行；未满足安全并行条件'
+        reserved = set()
+        for running in active:
+            devices = running['internal'].get('gpu_uuids')
+            if not devices or len(set(devices)) != running['doc']['resources']['gpus']:
+                return None, '前序任务的 GPU 设备归属待核查；暂不投放'
+            reserved.update(devices)
+        device_returns, allocation_returns = {}, {}
+        for prior in self.store.tasks():
+            internal = prior['internal']
+            if not (receipt := internal.get('gpu_return')):
+                continue
+            at = receipt['at']
+            request = internal.get('request_uuid')
+            allocation_returns[request] = max(at, allocation_returns.get(request, 0))
+            for device in internal.get('gpu_uuids') or ():
+                device_returns[device] = max(at, device_returns.get(device, 0))
         # Confirmed pending applications do not preclude reusing an allocation.
         # Uncertain submissions above still require reconciliation before reuse.
+        waiting_reason = None
         for resource in self.resources.values():
-            telemetry = resource.get('telemetry', {})
-            if resource['status'] != 'online' or not telemetry_is_fresh(resource) or resource.get('type') != required['type']:
+            telemetry = resource.get('telemetry') or {}
+            if resource['status'] != 'online' or resource.get('type') != required['type']:
+                continue
+            if resource.get('ownership') == 'unknown':
+                waiting_reason = 'GPU 申请归属待核查；暂不复用'
+                continue
+            if not telemetry_is_fresh(resource):
+                continue
+            if telemetry['at'] <= allocation_returns.get(resource['id'], 0):
+                waiting_reason = '等待设备归还后的新 GPU 采样'
                 continue
             if active:
                 if not sustained_low_utilization(resource.get('samples', []), time.time()):
                     continue
                 if time.time()-max(t['internal'].get('dispatched_at', time.time()) for t in active) < 300:
                     continue
-            managed_pids = set()
-            for running in active:
-                try:
-                    status = read_json(self.store.root/'tasks'/running['id']/'run/status.json', {})
-                    if not isinstance(status, dict):
-                        raise ValueError('Invalid runner status')
-                except (OSError, ValueError):
-                    return None, '原任务执行状态文件不可读，状态待核查，暂不增加并行'
-                managed_pids.update(str(s['pid']) for s in status.get('steps', []) if s.get('state') == 'running' and s.get('pid'))
-            occupied = {row[0] for row in telemetry.get('apps', []) if row[1] not in managed_pids}
+            occupied = reserved | {row[0] for row in telemetry.get('apps', [])}
+            stale = {gpu['uuid'] for gpu in telemetry.get('gpus', [])
+                     if telemetry['at'] <= device_returns.get(gpu['uuid'], 0)}
+            if stale:
+                waiting_reason = '等待设备归还后的新 GPU 采样'
             required_mb = memory_mb(required)
-            available = [g for g in telemetry.get('gpus', []) if g['uuid'] not in occupied and g['total_mb']-g['used_mb'] >= required_mb+reserve_mb(g, parallel=bool(active))]
+            unavailable = occupied | stale
+            available = [g for g in telemetry.get('gpus', []) if g['uuid'] not in unavailable and g['total_mb']-g['used_mb'] >= required_mb+reserve_mb(g, parallel=bool(active))]
             available.sort(key=lambda gpu: gpu['total_mb']-gpu['used_mb'], reverse=True)
             if len(available) >= required['gpus']:
                 return (resource, [g['uuid'] for g in available[:required['gpus']]]), ''
+            if reserved.intersection(g['uuid'] for g in telemetry.get('gpus', [])):
+                waiting_reason = '等待前序任务归还 GPU；验证与未标记 CPU 的打包仍占用所分配设备'
+        if waiting_reason:
+            return None, waiting_reason
         if any(r['status'] == 'online' and r.get('type') == required['type'] and telemetry_is_fresh(r) for r in self.resources.values()):
             return None, 'GPU 已就绪；当前空闲显存或并行条件尚不满足任务要求'
         replaceable = {r['id'] for r in self.replacement_candidates(task)}

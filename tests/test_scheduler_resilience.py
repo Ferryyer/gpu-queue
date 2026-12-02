@@ -19,7 +19,7 @@ class SchedulerResilienceTests(unittest.TestCase):
         self.home = Path(temporary.name)
         self.store = Store(self.home/'queue')
         self.control = Control(self.store)
-        self.platform = Markflow(self.store, dict(home=str(self.home)))
+        self.platform = Markflow(self.store, dict(home=str(self.home), username='fixture'))
         self.platform.check_auth = Mock()
         self.platform.lark = Mock(return_value=dict(messages=[]))
         self.platform.submit_job = Mock(return_value='synthetic-job')
@@ -148,6 +148,11 @@ class SchedulerResilienceTests(unittest.TestCase):
         pending, _ = self.task(2, active=False)
         request = '11111111-1111-4111-8111-111111111111'
         replacement = '22222222-2222-4222-8222-222222222222'
+        for resource in (request, replacement):
+            request_folder = self.home/'.local/state/markflow-gpu-requests'/resource
+            atomic_json(request_folder/'request.json', {'fields': {
+                '服务器用户名': 'fixture', '资源类型': 'H卡离线', '卡数': 1,
+            }})
         job = task['internal']['job_uuid']
         argv = ['/usr/bin/python3', str(status_path.parent/'runner.py')]
         task['internal'].update(request_uuid=request, argv=argv)

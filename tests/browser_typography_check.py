@@ -3,6 +3,7 @@ Run after `node scripts/build.mjs`, with Playwright + Chromium installed.
 """
 from pathlib import Path
 import json
+import os
 import subprocess
 import time
 from urllib.request import urlopen
@@ -11,7 +12,7 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS = ROOT / 'build' / 'typography'
 ARTIFACTS.mkdir(parents=True, exist_ok=True)
-BASE = 'http://127.0.0.1:8765'
+BASE = f"http://127.0.0.1:{int(os.environ.get('GPUQ_FIXTURE_PORT', '8765'))}"
 AUDIT = r'''() => {
  const rgb = c => (c.match(/[\d.]+/g)||[]).map(Number);
  const blend = (a,b) => a.slice(0,3).map((v,i)=>v*(a[3]??1)+b[i]*(1-(a[3]??1)));

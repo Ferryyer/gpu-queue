@@ -5,11 +5,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import time
 from .core import Store, HOME, DEFAULT_ROOT, SITE_URL, TERMINAL, atomic_json, read_json, canonical, document_digest, now
 from .platform import Markflow, PlatformError
 from .feishu import FeishuAuthError
-from .resources import published_resources
+from .resources import published_resources, terminal_time
+from .runner import verify_handoff_outputs
 
 from .control import Control, QueueChanged, ensure_stop_marker
 
@@ -30,6 +32,21 @@ def tail(path, limit=8000):
 class RunnerStatusError(ValueError):
     pass
 
+def gpu_work_pending(task):
+    internal, public = task['internal'], task['public']
+    if public.get('gpu_handoff') == 'artifacts_pending':
+        return True
+    if internal.get('gpu_return'):
+        return False
+    if internal.get('job_uuid'):
+        return True
+    return not internal.get('stop_confirmed') and (
+        public['state'] in {'starting', 'running', 'dispatching', 'execution_unknown', 'stopping', 'blocked'}
+        or internal.get('dispatch') in {'submitting', 'unknown'})
+
+def has_cpu_tail(task):
+    return any(step.get('executor') == 'cpu' for step in task['doc'].get('steps', []))
+
 def runner_status(path):
     try:
         status = read_json(path)
@@ -47,7 +64,8 @@ def execution_check(request, job):
             '并在飞书核查同一申请的回收通知。')
 
 def allocation_closure(resource, request):
-    if not request or resource.get('status') != 'closed' or resource.get('id', request) != request:
+    if (not request or resource.get('status') != 'closed'
+            or resource.get('id', request) != request or resource.get('ownership_conflict')):
         return None
     evidence = resource.get('closure', {'source': 'recorded_closure', 'request': request})
     if isinstance(evidence, dict) and evidence.get('request') == request:
@@ -63,6 +81,7 @@ class Service:
         self.error = None
         self.checked_at = None
         self._control = None
+        self.cpu_processes = {}
 
     @property
     def control(self):
@@ -81,7 +100,7 @@ class Service:
     def sync(self):
         resources = []
         for resource in published_resources(self.platform.resources).values():
-            resources.append({key: resource.get(key) for key in ['id', 'status', 'type', 'gpus', 'telemetry', 'error', 'release', 'monitor', 'recorded_phase']})
+            resources.append({key: resource.get(key) for key in ['id', 'status', 'type', 'gpus', 'telemetry', 'error', 'release', 'monitor', 'recorded_phase', 'ownership']})
         response = self.remote('/api/worker/sync', {'heartbeat': {
             'service': 'online', 'error': self.error, 'resources': resources,
             'resource_policy': self.store.metadata('resource_policy'), 'updated_at': now(),
@@ -344,31 +363,41 @@ class Service:
         if not job_id or not request_id:
             return
         folder = self.store.root/'tasks'/task['id']
-        job_folder = self.platform.job_folder(request_id)/job_id
+        cpu = internal.get('cpu_handoff')
+        job_folder = folder/'run' if cpu else self.platform.job_folder(request_id)/job_id
         status, status_error = None, None
         try:
             status = runner_status(folder/'run/status.json')
+            if cpu:
+                cpu_status = runner_status(folder/'run/cpu-status.json')
+                if cpu_status and status and len(cpu_status.get('steps', [])) < len(status.get('steps', [])):
+                    cpu_status.update(steps=status['steps'], stage=status['stage'], started_at=status['started_at'], gpu_verified=True)
+                status = cpu_status or status
         except RunnerStatusError as error:
             status_error = error
         job_error = None
         try:
-            job_status = read_json(job_folder/'status.json', {})
+            if cpu:
+                exit_receipt = self.executor_receipt(task, job_folder/'cpu-exit.json')
+                job_status = {'state': 'finished'} if exit_receipt else {}
+            else:
+                job_status = read_json(job_folder/'status.json', {})
             if not isinstance(job_status, dict):
                 raise ValueError('Invalid compute job status')
         except (OSError, ValueError) as error:
             # An unreadable receipt is not evidence that execution has ended.
             job_error = error
             job_status = {}
-        resource = self.platform.resources.get(request_id, {})
+        resource = {} if cpu else self.platform.resources.get(request_id, {})
         evidence = allocation_closure(resource, request_id)
         reported_closed = resource.get('status') == 'closed'
         job_finished = job_status.get('state') in ['finished', 'failed'] and job_status.get('uid', os.getuid()) == os.getuid()
-        identity = self.execution_identity(task, request_id, job_id) if evidence or job_finished else None
-        job_finished = job_finished and bool(identity)
+        identity = self.execution_identity(task, request_id, job_id) if evidence or (job_finished and not cpu) else None
+        job_finished = job_finished and bool(cpu or identity)
         closed = evidence and identity and not confirmed
         if job_error and not closed and (confirmed or recovering_job or internal.get('stop_requested_at')):
             raise job_error
-        if closed or job_finished or (confirmed and evidence):
+        if not cpu and (closed or job_finished or (confirmed and evidence)):
             # The runner may have finished after the first status snapshot.
             # Read again after observing exit before recording the outcome.
             try:
@@ -376,7 +405,11 @@ class Service:
                 status_error = None
             except RunnerStatusError as error:
                 status, status_error = None, error
-        if closed:
+        if closed and status and status['state'] == 'gpu_finished':
+            self.record_runner(task, status, folder, best_effort_logs=True)
+            public.update(state='execution_unknown', phase='等待 GPU 执行器交接回执',
+                          failureReason='平台已回收实例；等待核对 GPU 执行器与共享产物，CPU 收尾尚未启动')
+        elif closed:
             protected_terminal = public['state'] in ['failed', 'stopped']
             if not protected_terminal or (status and status['state'] in ['completed', 'failed']):
                 self.record_closed_runner(task, status, folder)
@@ -401,6 +434,18 @@ class Service:
             raise status_error
         elif status:
             self.record_runner(task, status, folder)
+            if status['state'] == 'gpu_finished':
+                public.update(state='running', phase='GPU 步骤已完成；等待执行器归还设备并确认产物')
+                if public.get('gpu_handoff') == 'artifacts_pending':
+                    public['phase'] = '设备已归还；共享产物待核验'
+                elif cpu:
+                    public['phase'] = 'GPU 设备已归还；等待 CPU 收尾执行器'
+                    if job_finished or time.time()-cpu > 180:
+                        public.update(state='execution_unknown', failureReason='CPU 收尾执行状态待核查；不会自动重跑')
+                elif internal.get('gpu_return', {}).get('exit_code') not in (None, 0) and not internal.get('stop_requested_at'):
+                    public.update(state='interrupted', failureReason='GPU 执行器异常退出；CPU 收尾未启动')
+            elif cpu:
+                public['phase'] = 'CPU 收尾阶段；GPU 设备已归还'
             if status['state'] in ['starting', 'running'] and (
                     time.time()-status.get('updated_at', 0)>180 or reported_closed):
                 if job_finished:
@@ -414,7 +459,9 @@ class Service:
         elif public['state'] not in TERMINAL and (
                 time.time()-internal.get('dispatched_at', job_status.get('at', 0)) > 180 or reported_closed):
             public['state'] = 'execution_unknown'
-        if public['state'] == 'execution_unknown':
+        if public['state'] == 'execution_unknown' and cpu:
+            public['failureReason'] = 'CPU 收尾执行状态待核查；不会自动重跑'
+        elif public['state'] == 'execution_unknown' and not (status and status['state'] == 'gpu_finished'):
             missing = ('缺少匹配原任务版本的投放回执' if evidence and not identity
                        else '缺少原作业终态或平台回收回执')
             public['failureReason'] = missing+'。'+execution_check(request_id, job_id)
@@ -438,6 +485,98 @@ class Service:
             # reconciliation, while verified history stays idle after restart.
             internal['terminal_reconciled'] = True
         self.save_if_changed(task, previous)
+
+    def executor_receipt(self, task, path):
+        internal = task['internal']
+        try:
+            with path.open() as stream:
+                if os.fstat(stream.fileno()).st_uid != os.getuid():
+                    return None
+                proof = json.load(stream)
+        except (OSError, ValueError):
+            return None
+        expected = {'task': task['id'], 'digest': task['digest'], 'request': internal.get('request_uuid'),
+                    'approved_at': internal.get('approved_at'), 'gpu_uuids': internal.get('gpu_uuids')}
+        if isinstance(proof, dict) and all(proof.get(key) == value for key, value in expected.items()):
+            at = terminal_time(proof.get('at'), time.time()+5)
+            if at is not None and type(proof.get('exit_code')) is int:
+                return {**proof, 'at': at}
+        return None
+
+    def reconcile_gpu(self, task):
+        internal, public = task['internal'], task['public']
+        request, job = internal.get('request_uuid'), internal.get('job_uuid')
+        if (not job or not request or not internal.get('approved_at')
+                or internal.get('gpu_return', {}).get('source') in {'executor', 'stop'}):
+            return
+        folder = self.store.root/'tasks'/task['id']
+        resource = self.platform.resources.get(request, {})
+        previous = deepcopy(task)
+        if not self.execution_identity(task, request, job) or resource.get('ownership_conflict'):
+            return
+        try:
+            job_status = read_json(self.platform.job_folder(request)/job/'status.json', {})
+            if not isinstance(job_status, dict):
+                job_status = {}
+        except (OSError, ValueError):
+            job_status = {}
+        at = terminal_time(job_status.get('at'), time.time()+5)
+        finished = (job_status.get('state') == 'finished' and job_status.get('uid') == os.getuid()
+                    and type(job_status.get('exit_code')) is int and at is not None
+                    and at >= internal.get('dispatched_at', 0)-5)
+        if internal.get('return_protocol'):
+            proof = self.executor_receipt(task, folder/'run/gpu-return.json')
+            finished = (finished and proof and proof['exit_code'] == job_status['exit_code']
+                        and internal.get('gpu_uuids') and internal.get('dispatched_at', 0)-5 <= proof['at'] <= at+5)
+        if finished:
+            if internal.get('return_protocol'):
+                at = max(at, proof['at'])
+            internal['gpu_return'] = {'at': at, 'source': 'executor', 'exit_code': job_status['exit_code']}
+            public['gpu_handoff'] = 'returned'
+        elif allocation_closure(resource, request):
+            at = terminal_time(resource.get('terminal_at'), time.time()+5) or time.time()
+            internal.setdefault('gpu_return', {'at': at, 'source': 'platform_closed'})
+            public['gpu_handoff'] = 'closed'
+            # The closure can settle the device reservation, but does not validate the artifacts.
+            if public['state'] == 'running' and public.get('phase', '').startswith('GPU 步骤已完成'):
+                public.update(state='execution_unknown', failureReason='平台已回收实例；GPU 执行器交接回执缺失，CPU 收尾暂不启动')
+        elif public['state'] in TERMINAL or public.get('phase', '').startswith('GPU 步骤已完成'):
+            public['gpu_handoff'] = 'awaiting_receipt'
+        self.save_if_changed(task, previous)
+
+    def advance_cpu(self, task):
+        internal = task['internal']
+        if (not internal.get('return_protocol') or internal.get('gpu_return', {}).get('exit_code') != 0
+                or task['public']['state'] not in {'running', 'stopping', 'execution_unknown'}
+                or not has_cpu_tail(task)):
+            return
+        folder = self.store.root/'tasks'/task['id']
+        run = folder/'run'
+        if task['id'] in self.cpu_processes or (run/'cpu-supervisor.claim').exists():
+            return
+        stop_requested = internal.get('stop_requested_at')
+        if stop_requested and not internal.get('cpu_handoff'):
+            return
+        previous = deepcopy(task)
+        if not stop_requested:
+            try:
+                verify_handoff_outputs(folder, task['doc'], runner_status(run/'status.json') or {})
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                task['public'].update(gpu_handoff='artifacts_pending', phase='设备已归还；共享产物待核验')
+                self.save_if_changed(task, previous)
+                return
+        task['public'].update(gpu_handoff='returned', phase='GPU 设备已归还；等待 CPU 收尾执行器')
+        internal.setdefault('cpu_handoff', time.time())
+        self.save_if_changed(task, previous)
+        atomic_json(run/'cpu-handoff.json', {'digest': task['digest'], 'job': internal['job_uuid'],
+                                            'approved_at': internal['approved_at']})
+        # A restart may repeat the local spawn until the supervisor claims it.
+        # The exclusive claim precedes all execution, including stop handling.
+        control = self.stop_control(folder)
+        with (run/'cpu-entry.log').open('ab') as log:
+            self.cpu_processes[task['id']] = subprocess.Popen(
+                ['/usr/bin/python3', '-I', str(control), 'cpu', str(folder)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
 
     def stop_control(self, folder):
         target = folder/'run/stop-control.py'
@@ -489,21 +628,32 @@ class Service:
                 proof = {}
         except (OSError, ValueError, TypeError):
             proof = {}
+        cpu = internal.get('cpu_handoff')
         supervisor = ['/usr/bin/python3', '-I', str(folder/'run/stop-control.py'), 'supervise', str(folder)]
         valid = (bool(request and job) and original_request == request and
                  proof.get('task')==task['id'] and proof.get('digest')==task['digest'] and
                  proof.get('stop_at')==internal['stop_requested_at'] and proof.get('uid')==os.getuid() and
                  proof.get('request')==request and (proof.get('job')==job or
-                 proof.get('job') is None and proof.get('mode')=='supervisor' and original_argv == supervisor))
+                 proof.get('job') is None and (cpu or proof.get('mode')=='supervisor' and original_argv == supervisor)) and
+                 (proof.get('mode') == 'cpu') == bool(cpu))
         resource = self.platform.resources.get(request, {})
-        closed = (original_request == request and allocation_closure(resource, request)
-                  and (not job or self.execution_identity(task, request, job)))
-        if (valid and proof.get('state')=='stopped') or closed:
+        allocation_closed = (not cpu and original_request == request and allocation_closure(resource, request)
+                             and (not job or self.execution_identity(task, request, job)))
+        stopped_before_cpu = (not cpu and has_cpu_tail(task) and
+                              internal.get('gpu_return', {}).get('source') == 'executor')
+        if (valid and proof.get('state')=='stopped') or allocation_closed or stopped_before_cpu:
+            if not cpu and not internal.get('return_protocol') and not internal.get('gpu_return'):
+                internal['gpu_return'] = {'at': terminal_time(proof.get('at'), time.time()+5) or time.time(),
+                                          'source': 'platform_closed' if allocation_closed else 'stop'}
+                public['gpu_handoff'] = 'closed' if allocation_closed else 'returned'
+            if stopped_before_cpu:
+                public['gpu_handoff'] = 'returned'
             if job:
                 # Matching stop proof is written after the process exits. A
                 # natural completion since tick's first refresh takes priority.
                 self.refresh_task(task)
                 if public['state'] == 'completed':
+                    self.save_if_changed(task, previous)
                     return
             self.control.confirm_stop(task['id'],task['digest'])
             internal['stop_confirmed'] = True
@@ -516,6 +666,9 @@ class Service:
             self.save_if_changed(task, previous);return
         if valid and proof.get('state')=='unverified':
             self.stop_pending(task, '停止状态待核查：'+redact(proof.get('error','未能确认所有任务进程退出')), previous)
+            return
+        if cpu:
+            self.stop_pending(task, '已通知 CPU 收尾执行器停止，等待进程退出确认', previous)
             return
         if not request or not job:
             reason = public.get('failureReason', '执行状态待核查')
@@ -656,7 +809,8 @@ class Service:
         control = self.stop_control(folder)
         argv = ['/usr/bin/python3', '-I', str(control), 'supervise', str(folder)]
         internal = task['internal']
-        internal.update(request_uuid=resource['id'], dispatch='submitting', argv=argv, dispatched_at=time.time(), gpu_uuids=devices)
+        internal.update(request_uuid=resource['id'], dispatch='submitting', argv=argv, dispatched_at=time.time(),
+                        gpu_uuids=devices, return_protocol=1)
         task['public'].update(state='dispatching', phase='等待 GPU 执行入口领取任务')
         atomic_json(folder/'run/approval.json', {'digest': task['digest'], 'approved_at': internal['approved_at'], 'gpu_uuids': devices})
         atomic_json(folder/'run/dispatch.json', {'task':task['id'],'digest':task['digest'],'request':resource['id'],'argv':argv})
@@ -674,6 +828,8 @@ class Service:
         self.platform.begin_task_sampling(task)
 
     def tick(self):
+        self.cpu_processes = {task_id: process for task_id, process in self.cpu_processes.items()
+                              if process.poll() is None}
         for task in self.store.tasks():
             internal, public = task['internal'], task['public']
             # blocked and ambiguous submissions still need receipt reconciliation.
@@ -689,11 +845,11 @@ class Service:
         # Synchronize authorization and order before any platform operation.
         self.sync()
         for task in self.store.tasks():
+            self.reconcile_gpu(task)
+            self.advance_cpu(task)
             self.process_stop(task)
         tasks = self.store.tasks()
-        active = [t for t in tasks if not t['internal'].get('stop_confirmed') and (
-                  t['public']['state'] in ['starting', 'running', 'dispatching', 'execution_unknown', 'stopping', 'blocked']
-                  or t['internal'].get('dispatch') in ['submitting', 'unknown'])]
+        active = [t for t in tasks if gpu_work_pending(t)]
         pending = sorted([t for t in tasks if t['internal'].get('approved_at')
                           and not t['internal'].get('dispatch') and not t['internal'].get('job_uuid')
                           and t['public']['state'] in ['queued', 'waiting_gpu', 'checking_resources']], key=lambda t: t['internal']['position'])
@@ -727,18 +883,22 @@ class Service:
         # A failed/blocked submission may still be running. It must be reconciled
         # before any future release adapter can act on this intent.
         busy = any(t['internal'].get('approved_at') and (
-            t['public']['state'] not in TERMINAL or
-            t['internal'].get('dispatch') in ['submitting', 'unknown'] and not t['internal'].get('stop_confirmed')
+            gpu_work_pending(t) or not t['internal'].get('gpu_return') and t['public']['state'] not in TERMINAL
         ) for t in tasks)
         changed = False
         for resource in self.platform.resources.values():
-            if not resource.get('owned_by_gpuq') or not resource.get('release_when_done') or resource['status'] in ['closed', 'failed']:
+            if (not resource.get('owned_by_gpuq') or resource.get('ownership') == 'unknown'
+                    or not resource.get('release_when_done') or resource['status'] == 'failed'):
                 continue
-            intended = 'armed' if busy else 'pending_interface'
+            closed = allocation_closure(resource, resource['id'])
+            intended = 'confirmed' if closed else 'armed' if busy else 'pending_interface'
             if resource.get('release', {}).get('state') == intended:
                 continue
-            release = {'state': intended, 'at': now(), 'released': False,
-                       'reason': '等待已启动的队列结束' if busy else '队列已结束；平台尚无成员主动释放接口，资源未确认释放'}
+            reasons = {'armed': '等待已批准任务完成 GPU 阶段并确认归还设备',
+                       'pending_interface': '释放意图已保存；成员端无主动释放入口，等待平台回收回执',
+                       'confirmed': '平台已确认回收该实例'}
+            release = {'state': intended, 'at': now(), 'released': intended == 'confirmed',
+                       'reason': reasons[intended]}
             resource['release'] = release
             atomic_json(self.store.root/'release-intents'/(resource['id']+'.json'), {'request': resource['id'], **release})
             changed = True

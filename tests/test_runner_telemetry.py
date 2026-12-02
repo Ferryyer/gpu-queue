@@ -152,18 +152,20 @@ class RunnerTelemetryPlatformTests(unittest.TestCase):
         self.home = Path(directory.name)
         self.task = dict(id='GQ-test', public=dict(state='running'), doc=dict(resources=REQUIREMENTS),
                          internal=dict(request_uuid=REQUEST, approved_at='browser', dispatch='submitted',
-                                       job_uuid='compute', dispatched_at=NOW-700))
+                                       job_uuid='compute', dispatched_at=NOW-700, gpu_uuids=['GPU-other']))
         self.store = Mock(root=self.home/'queue')
         self.store.metadata.side_effect = lambda key, *args: (
             {'replace_timed_out_gpu': True} if key == 'resource_policy' else None)
         self.store.tasks.return_value = [self.task]
-        self.adapter = Markflow(self.store, dict(home=str(self.home)))
+        self.adapter = Markflow(self.store, dict(home=str(self.home), username='fixture'))
         self.adapter.check_auth = Mock()
         self.adapter.lark = Mock(return_value=dict(messages=[]))
         self.adapter.submit_job = Mock(return_value=JOB)
         self.resource = dict(id=REQUEST, status='online', type=REQUIREMENTS['type'],
                              telemetry=sample(NOW-10), probe_checked=NOW-10)
         self.adapter.resources[REQUEST] = self.resource
+        atomic_json(self.home/'.local/state/markflow-gpu-requests'/REQUEST/'request.json',
+                    {'fields': {'服务器用户名': 'fixture', '资源类型': REQUIREMENTS['type']}})
         self.state = self.store.root/'tasks'/self.task['id']/'run/status.json'
         clock = patch('time.time', return_value=NOW)
         self.clock = clock.start()
@@ -280,6 +282,7 @@ class RunnerTelemetryPlatformTests(unittest.TestCase):
 
     def test_parallel_admission_has_room_for_five_platform_samples(self):
         self.write_runner(steps=[dict(state='running', pid=1234)])
+        self.resource['telemetry']['apps'] = [['GPU-other', '1234']]
         self.resource['samples'] = [dict(at=NOW-offset, utilization=10)
                                     for offset in (540, 405, 270, 135, 0)]
         pending = dict(internal={}, doc=dict(resources=REQUIREMENTS))

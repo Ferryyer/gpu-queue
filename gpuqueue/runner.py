@@ -141,11 +141,11 @@ def expand(value, folder, doc):
         value = value.replace('{'+key+'}', str(replacement))
     return value
 
-def execute(folder):
+def execute(folder, *, cpu=False):
     folder = Path(folder).resolve()
     run = folder / 'run'
-    state_file = run / 'status.json'
-    claim = run / 'attempt.claim'
+    state_file = run / ('cpu-status.json' if cpu else 'status.json')
+    claim = run / ('cpu-attempt.claim' if cpu else 'attempt.claim')
     # Atomic across GPU hosts and invocations. An interrupted attempt is never retried.
     fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
@@ -165,21 +165,38 @@ def execute(folder):
         for relative, digest in doc['files'].items():
             if sha(folder/'code'/relative) != digest:
                 raise ValueError('Code snapshot changed after approval')
-        for item in doc['inputs'] + doc['runtimes']:
+        steps = doc['steps']
+        boundary = next((i for i, step in enumerate(steps) if step.get('executor') == 'cpu'), len(steps))
+        start, end = (boundary, len(steps)) if cpu else (0, boundary)
+        runtimes = {str(Path(step['argv'][0])) for step in steps[start:end]}
+        for item in doc['inputs'] + [item for item in doc['runtimes'] if item['path'] in runtimes]:
             path = Path(item['path'])
             stat = path.stat()
             if stat.st_size != item['size'] or stat.st_mtime_ns != item['mtime_ns'] or ('sha256' in item and sha(path) != item['sha256']):
                 raise ValueError('Input or runtime changed: '+item['path'])
-        gpu = subprocess.run(['nvidia-smi', '--query-gpu=uuid', '--format=csv,noheader'], capture_output=True, text=True, timeout=30)
-        if gpu.returncode or not gpu.stdout.strip():
-            raise RuntimeError('GPU verification failed; refusing CPU fallback')
         device_ids = approval.get('gpu_uuids', [])
-        if len(device_ids) != doc['resources']['gpus'] or not set(device_ids).issubset(set(gpu.stdout.split())):
-            raise RuntimeError('Assigned GPU identity is unavailable')
-        status['gpu_verified'] = True
         sampler = TelemetrySampler()
-        sampler.tick(status)
-        for index, step in enumerate(doc['steps']):
+        if cpu:
+            handoff = json.loads((run/'cpu-handoff.json').read_text())
+            prior = json.loads((run/'status.json').read_text())
+            if (not handoff.get('job') or handoff.get('digest') != plan['digest']
+                    or handoff.get('approved_at') != approval['approved_at']
+                    or prior.get('state') != 'gpu_finished' or prior.get('stage') != boundary
+                    or len(prior['steps']) != boundary or boundary == len(steps)):
+                raise RuntimeError('CPU handoff does not match the completed GPU phase')
+            status.update(steps=prior['steps'], stage=boundary, started_at=prior['started_at'], gpu_verified=True)
+            verify_handoff_outputs(folder, doc, prior)
+            sampler.next_at = float('inf')
+        else:
+            gpu = subprocess.run(['nvidia-smi', '--query-gpu=uuid', '--format=csv,noheader'], capture_output=True, text=True, timeout=30)
+            if gpu.returncode or not gpu.stdout.strip():
+                raise RuntimeError('GPU verification failed; refusing CPU fallback')
+            if len(set(device_ids)) != doc['resources']['gpus'] or not set(device_ids).issubset(set(gpu.stdout.split())):
+                raise RuntimeError('Assigned GPU identity is unavailable')
+            status['gpu_verified'] = True
+            sampler.tick(status)
+        for index in range(start, end):
+            step = steps[index]
             # Verify the frozen code again at step boundaries.
             for relative, digest in doc['files'].items():
                 if sha(folder/'code'/relative) != digest:
@@ -191,7 +208,9 @@ def execute(folder):
             env = dict(os.environ)
             for key, value in step['env'].items():
                 env[key] = expand(value, folder, doc)
-            env.update(CUDA_VISIBLE_DEVICES=','.join(device_ids), GPUQ_OUTPUT_DIR=str(folder/'outputs'), GPUQ_TASK_ID=folder.name, PYTHONDONTWRITEBYTECODE='1')
+            env.update(CUDA_VISIBLE_DEVICES='' if cpu else ','.join(device_ids), GPUQ_OUTPUT_DIR=str(folder/'outputs'), GPUQ_TASK_ID=folder.name, PYTHONDONTWRITEBYTECODE='1')
+            if cpu:
+                env['NVIDIA_VISIBLE_DEVICES'] = 'void'
             argv = [expand(a, folder, doc) for a in step['argv']]
             cwd = Path(expand(step['cwd'], folder, doc)).resolve()
             if not cwd.is_relative_to(Path.home().resolve()) or not cwd.is_dir():
@@ -241,15 +260,14 @@ def execute(folder):
             if code != 0:
                 record['state'] = 'failed'
                 raise RuntimeError(f'{step["name"]} exited with code {code}')
-            for output in step['outputs']:
-                path = Path(expand(output, folder, doc)).resolve()
-                if not path.is_relative_to((folder/'outputs').resolve()) or not path.is_file():
-                    raise RuntimeError('Expected output missing: '+output)
-                record['outputs'].append({'path': str(path), 'name': path.name, 'size': path.stat().st_size})
+            record['outputs'].extend(verify_outputs(folder, doc, step))
             record['state'] = 'completed'
             status['updated_at'] = time.time()
             write(state_file, status)
-        status.update(state='completed', stage=len(doc['steps']), finished_at=time.time(), updated_at=time.time())
+        state = 'completed' if end == len(steps) else 'gpu_finished'
+        if state == 'gpu_finished':
+            status['handoff_outputs'] = handoff_outputs(folder, doc)
+        status.update(state=state, stage=end, finished_at=time.time(), updated_at=time.time())
         write(state_file, status)
         return 0
     except BaseException as error:
@@ -260,6 +278,29 @@ def execute(folder):
         print(type(error).__name__+': '+str(error), file=sys.stderr)
         return 1
 
+def verify_outputs(folder, doc, step, *, handoff=False):
+    for output in step['outputs']:
+        path = Path(expand(output, folder, doc)).resolve()
+        if not path.is_relative_to((folder/'outputs').resolve()) or not path.is_file():
+            raise RuntimeError('Expected output missing: '+output)
+        stat = path.stat()
+        record = {'path': str(path), 'name': path.name, 'size': stat.st_size}
+        if handoff:
+            record['mtime_ns'] = stat.st_mtime_ns
+        yield record
+
+
+def verify_handoff_outputs(folder, doc, status):
+    if (status.get('state') != 'gpu_finished' or not status.get('handoff_outputs')
+            or status['handoff_outputs'] != handoff_outputs(folder, doc)):
+        raise RuntimeError('GPU outputs changed before CPU handoff')
+
+
+def handoff_outputs(folder, doc):
+    return [output for step in doc['steps'] if step.get('executor') != 'cpu'
+            for output in verify_outputs(folder, doc, step, handoff=True)]
+
+
 if __name__ == '__main__':
     os.umask(0o077)
-    sys.exit(execute(sys.argv[1]))
+    sys.exit(execute(sys.argv[1], cpu=sys.argv[2:] == ['cpu']))

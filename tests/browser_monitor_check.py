@@ -1,6 +1,7 @@
 """CPU fixture browser check for monitor freshness, reflow and JSON export."""
 from pathlib import Path
 import json
+import os
 import subprocess
 import time
 from urllib.request import urlopen
@@ -9,6 +10,7 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / 'build' / 'monitor'
 OUT.mkdir(parents=True, exist_ok=True)
+BASE = f"http://127.0.0.1:{int(os.environ.get('GPUQ_FIXTURE_PORT', '8765'))}"
 server = subprocess.Popen(['node', 'tests/local_server.mjs'], cwd=ROOT,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 try:
@@ -16,32 +18,37 @@ try:
         if server.poll() is not None:
             raise RuntimeError(server.stderr.read().decode())
         try:
-            urlopen('http://127.0.0.1:8765', timeout=1).close()
+            urlopen(BASE, timeout=1).close()
             break
         except OSError:
             time.sleep(.1)
     else:
         raise RuntimeError('Fixture did not start')
     with sync_playwright() as p:
-        browser = p.chromium.launch(args=['--no-sandbox'])
+        engine = os.environ.get('GPUQ_TEST_BROWSER', 'chromium')
+        browser = getattr(p, engine).launch(args=['--no-sandbox'] if engine == 'chromium' else [])
         page = browser.new_page(viewport={'width':1440, 'height':1100})
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
         sample_at = time.time() - 30
         def state(route):
             data = route.fetch().json()
-            data['heartbeat']['resources'] = [dict(id='fixture-instance', status='online', telemetry=dict(
+            data['heartbeat']['resources'] = [dict(id='fixture-instance', status='online',
+                ownership='queue', release=dict(state='pending_interface', reason='释放意图已保存；等待平台回收回执'),
+                telemetry=dict(
                 at=sample_at, host='fixture-gpu-host', gpus=[dict(index=0, name='H100',
                 used_mb=40960, total_mb=81920, utilization=65, temperature_c=61)]))]
             route.fulfill(json=data)
         page.route('**/api/state', state)
         page.route('**/api/host', lambda route: route.fulfill(json={'available':True,'at':time.time(),'text':'42 个线程\n8 个进程 · fixture-user'}))
-        page.goto('http://127.0.0.1:8765')
+        page.goto(BASE)
         page.locator('.full-monitor>summary').click()
         expect(page.locator('#account-summary')).to_contain_text('42 个线程')
         page.locator('.account-monitor summary').click()
         expect(page.locator('#account-threads')).to_contain_text('fixture-user')
         expect(page.locator('#server-resources')).to_contain_text('61 °C')
+        expect(page.locator('#server-resources')).to_contain_text('任务台申请')
+        expect(page.locator('#server-resources')).to_contain_text('释放意图已保存；等待平台回收回执')
         expect(page.locator('#server-resources')).to_contain_text('40.0 / 80.0 GiB')
         expect(page.locator('#memory-value')).to_contain_text('GiB')
         sample_at += 25

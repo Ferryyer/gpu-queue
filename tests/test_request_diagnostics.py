@@ -14,6 +14,7 @@ from gpuqueue.service import Service
 
 
 REQUEST = '11111111-1111-4111-8111-111111111111'
+AVAILABLE = '22222222-2222-4222-8222-222222222222'
 
 
 class RequestDiagnosticsTests(unittest.TestCase):
@@ -123,7 +124,8 @@ class RequestDiagnosticsTests(unittest.TestCase):
         task = self.task()
         folder = self.home/'.local/state/markflow-gpu-requests'/REQUEST
         atomic_json(folder/'request.json', {'fields': {'服务器用户名': 'linlishuo'}})
-        self.adapter.resources['available'] = dict(id='available', status='online', type='H卡离线',
+        atomic_json(folder.parent/AVAILABLE/'request.json', {'fields': {'服务器用户名': 'linlishuo', '资源类型': 'H卡离线'}})
+        self.adapter.resources[AVAILABLE] = dict(id=AVAILABLE, status='online', type='H卡离线',
             telemetry=dict(at=time.time(), gpus=[dict(uuid='GPU-1', total_mb=81920, used_mb=1)], apps=[]))
         for phase in ['submitting', 'submission_unknown']:
             with self.subTest(phase=phase):
@@ -137,7 +139,7 @@ class RequestDiagnosticsTests(unittest.TestCase):
         self.assertEqual(read_json(folder/'state.json')['state'], 'submitted')
         task['internal']['request_uuid'] = REQUEST
         selection, reason = self.adapter.select(task, [])
-        self.assertEqual(selection[0]['id'], 'available')
+        self.assertEqual(selection[0]['id'], AVAILABLE)
         self.assertEqual(selection[1], ['GPU-1'])
         self.assertEqual(reason, '')
         self.assertEqual(self.adapter.resources[REQUEST]['status'], 'pending')
@@ -347,6 +349,9 @@ class RequestDiagnosticsTests(unittest.TestCase):
 
     def enable_replacement(self):
         self.store.metadata('resource_policy', {'replace_timed_out_gpu': True})
+        folder = self.home/'.local/state/markflow-gpu-requests'/REQUEST
+        atomic_json(folder/'request.json', {'fields': {'服务器用户名': 'linlishuo', '资源类型': 'H卡离线', '卡数': 1}})
+        atomic_json(folder/'state.json', {'request': REQUEST, 'state': 'submitted'})
         resource = dict(id=REQUEST, status='unknown', recorded_phase='submitted',
                         ready_message='old-ready', type='H卡离线', gpus=1,
                         error='GPU 检查超时；不会据此重复申请')

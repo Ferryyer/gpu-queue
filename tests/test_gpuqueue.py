@@ -260,7 +260,7 @@ class QueueTests(unittest.TestCase):
   service.remote=Mock(return_value={'revision':1,'tasks':[{'id':task['id'],'digest':'bad','approved_at':'now','position':0}]})
   service.sync();self.assertIsNone(self.store.get(task['id'])['internal']['approved_at'])
  def test_gpu_selection_requires_sustained_low_use_and_memory(self):
-  task=self.task();running=self.task();running['internal']['dispatched_at']=time.time()-600
+  task=self.task();running=self.task();running['internal'].update(dispatched_at=time.time()-600,gpu_uuids=['GPU-other'])
   adapter=Markflow(self.store,{'username':'linlishuo'})
   resource={'id':'test','status':'online','type':'H卡离线','telemetry':{'at':time.time(),'gpus':[{'uuid':'GPU-test','total_mb':81920,'used_mb':1024,'utilization':10}],'apps':[]},'samples':[{'at':time.time()-300+i*30,'utilization':10} for i in range(11)]}
   adapter.resources={'test':resource}
@@ -307,7 +307,7 @@ class QueueTests(unittest.TestCase):
   adapter=Markflow(self.store,{'home':str(self.root)})
   adapter.resources={request:{'id':request,'status':'online','type':'H卡离线','telemetry':{'at':1000,'gpus':[{'uuid':'GPU-test','total_mb':81920,'used_mb':1}],'apps':[]}}}
   job_file=adapter.job_folder(request)/job/'status.json'
-  if job_state is not None:atomic_json(job_file,{'state':job_state})
+  if job_state is not None:atomic_json(job_file,{'state':job_state,'at':999,'uid':os.getuid(),'exit_code':1})
   else:job_file.unlink(missing_ok=True)
   adapter.refresh=Mock();adapter.request=Mock();adapter.submit_job=Mock()
   return Service({},self.store,adapter),task,folder
@@ -611,8 +611,11 @@ class ServiceRefreshTests(unittest.TestCase):
   self.assertEqual(saved['public']['events'].count('全部步骤成功完成'), 1)
   self.assertEqual(self.control.state()['tasks'][0]['state'], 'completed')
   self.service = Service({}, self.store, self.platform)
+  def no_result_refresh(path, *args):
+   self.assertNotEqual(Path(path), self.store.root/'tasks'/task['id']/'run/status.json')
+   return read_json(path, *args)
   with patch.object(self.store, 'save', wraps=self.store.save) as save, \
-       patch('gpuqueue.service.read_json', side_effect=AssertionError('settled task read')):
+       patch('gpuqueue.service.read_json', side_effect=no_result_refresh):
    self.service.tick()
   save.assert_not_called()
   self.platform.request.assert_not_called()
@@ -718,8 +721,11 @@ class ServiceRefreshTests(unittest.TestCase):
     self.assertEqual(saved['public']['state'], state)
     self.assertTrue(saved['internal'].get('terminal_reconciled'))
     self.reopen_service()
+    def no_result_refresh(path, *args):
+     self.assertNotEqual(Path(path), self.store.root/'tasks'/task['id']/'run/status.json')
+     return read_json(path, *args)
     with patch.object(self.store, 'save', wraps=self.store.save) as save, \
-         patch('gpuqueue.service.read_json', side_effect=AssertionError('already reconciled read')):
+         patch('gpuqueue.service.read_json', side_effect=no_result_refresh):
      self.service.tick()
     save.assert_not_called()
     self.platform.request.assert_not_called()
@@ -975,6 +981,15 @@ class BlockedStopTests(unittest.TestCase):
         following = self.store.get(self.following['id'])
         following['public']['state'] = 'completed'
         self.store.save(following)
+        internal = following['internal']
+        returned_at = time.time()
+        atomic_json(self.store.root/'tasks'/following['id']/'run/gpu-return.json', {
+            'task': following['id'], 'digest': following['digest'], 'request': internal['request_uuid'],
+            'approved_at': internal['approved_at'], 'gpu_uuids': internal['gpu_uuids'],
+            'at': returned_at, 'exit_code': 0})
+        atomic_json(self.platform.job_folder(internal['request_uuid'])/internal['job_uuid']/'status.json',
+                    {'state': 'finished', 'at': returned_at, 'uid': os.getuid(), 'exit_code': 0})
+        self.idle_resource()
         next_task = self.add_task(3)
         self.control.start(next_task['id'], next_task['digest'])
         original = self.store.get(self.task['id'])
@@ -1348,6 +1363,8 @@ class BlockedStopTests(unittest.TestCase):
         self.stop()
         self.service.tick()
         self.receipt()
+        atomic_json(self.platform.job_folder('original')/'compute-job/status.json',
+                    {'state': 'finished', 'at': time.time(), 'uid': os.getuid(), 'exit_code': 0})
         atomic_json(self.folder/'run/status.json', {'state': 'completed', 'stage': 1,
             'started_at': time.time()-10, 'updated_at': time.time(), 'finished_at': time.time(),
             'steps': [{'state': 'completed', 'outputs': ['saved-result']}]})
