@@ -6,6 +6,7 @@ import pwd
 import time
 
 from .core import Store, canonical, now, atomic_json, read_json, TERMINAL
+from .task_status import STATE_PHASES, archived_progress, display_time
 
 LIVE = {'ready', 'queued', 'waiting_gpu', 'checking_resources'}
 DELETABLE = {'completed', 'cancelled', 'stopped', 'failed', 'interrupted'}
@@ -14,6 +15,83 @@ STOPPABLE = LIVE | {'dispatching', 'starting', 'running', 'execution_unknown', '
 MAY_EXECUTE = (STOPPABLE - LIVE) | {'stopping'}
 EXCEPTION_STATES = {'failed', 'interrupted'}
 OUTCOMES = {'withdraw': 'withdrawn', 'stop': 'stop_requested', 'close': 'review_closed'}
+
+def execution_phase(task, internal):
+    state = task['state']
+    updated_at = task.get('phase_updated_at')
+    if state in {'dispatching', 'starting', 'running', 'execution_unknown'}:
+        task['request_uuid'] = internal.get('request_uuid') or task.get('request_uuid')
+        task['job_uuid'] = internal.get('job_uuid') or task.get('job_uuid')
+    if state == 'dispatching':
+        if task.get('job_uuid'):
+            task.update(queue_stage='waiting_claim', phase='等待 GPU 执行入口领取任务')
+        else:
+            reason = '正在提交计算，等待投放回执' if internal.get('dispatch') == 'submitting' else STATE_PHASES[state]
+            task.update(queue_stage='compute_receipt', phase=reason)
+        return updated_at or display_time(internal.get('dispatched_at')) or task['claimed_at']
+    if state == 'stopping':
+        return updated_at or task['stop_requested_at']
+    if state in RETIRED_DRAFTS:
+        task['phase'] = STATE_PHASES[state]
+        return task.get('withdrawn_at')
+    if state in DELETABLE | {'starting', 'running', 'blocked', 'execution_unknown', 'ready'}:
+        reason = task.get('failureReason') if state in {'failed', 'interrupted', 'blocked', 'execution_unknown'} else None
+        if state == 'running' and task.get('gpu_handoff'):
+            reason = task.get('phase')
+        task['phase'] = reason or STATE_PHASES[state]
+    for record in reversed(task.get('step_records', [])):
+        stamp = display_time(record.get('finished_at') or record.get('started_at'))
+        if stamp:
+            break
+    else:
+        stamp = None
+    if state == 'cancelled':
+        return task['stop_requested_at'] or updated_at
+    if state == 'stopped':
+        return task['stopped_at'] or updated_at or stamp
+    if state == 'ready':
+        return task.get('created_at')
+    return updated_at or stamp or task['approved_at']
+
+
+def pending_phase(head, resources, auth, replacement):
+    resource = resources.get(head.get('request_uuid'), {})
+    recorded = resource.get('recorded_phase')
+    replacing = replacement and replacement.get('request') == head.get('request_uuid')
+    head['queue_stage'] = 'checking_resources'
+    if auth.get('state') == 'blocked':
+        head.update(queue_stage='feishu_auth', phase='等待飞书本人授权，尚未投放计算。'+auth['message'],
+                    phase_updated_at=auth.get('checked_at') or head['phase_updated_at'])
+    elif replacing and (recorded == 'submitting' or
+                        not resource and head['phase_updated_at'] == replacement.get('at')):
+        head.update(queue_stage='replacement_submitting', phase_updated_at=replacement.get('at'))
+    elif recorded in ('submitting', 'submission_unknown'):
+        head['queue_stage'] = 'request_unknown'
+        if replacing:
+            head['phase'] = '旧 GPU 探测超时，补申请回执待核查。'+head['phase']
+    elif resource.get('status') == 'ready' or (
+            resource.get('status') == 'online' and
+            -5 <= time.time()-(resource.get('telemetry') or {}).get('at', 0) < 90):
+        head['queue_stage'] = 'resource_ready'
+    elif recorded == 'submitted' and resource.get('status') == 'pending':
+        if replacing:
+            head.update(queue_stage='replacement_submitted', phase='旧 GPU 探测超时，已补申请一次。'+head['phase'])
+        else:
+            head['queue_stage'] = 'request_submitted'
+    elif not replacement:
+        kind = (head.get('resources') or {}).get('type')
+        probes = [resource] if resource else resources.values()
+        probes = [r for r in probes if r.get('status') not in {'closed', 'failed'}
+                  and (not kind or r.get('type') == kind)]
+        timeout = max((r['probe_timeout_at'] for r in probes if r.get('probe_timeout_at')), default=None)
+        probing = max((r['probe_started_at'] for r in probes if r.get('probe_started_at')), default=None)
+        if timeout and (not probing or timeout >= probing):
+            head.update(queue_stage='probe_timeout', phase_updated_at=timeout)
+            if '超时' not in head['phase']:
+                head['phase'] = '旧 GPU 只读探测超时。'+head['phase']
+        elif probing:
+            head.update(queue_stage='probing', phase_updated_at=probing)
+            head['phase'] = '正在探测已有 GPU。'+head['phase']
 
 class ControlError(RuntimeError):
     def __init__(self, message, status=409):
@@ -90,8 +168,13 @@ class Control:
     def revision(db):
         return int(db.execute("SELECT value FROM queue_meta WHERE key='revision'").fetchone()[0])
 
+    @staticmethod
+    def read_heartbeat(db):
+        row = db.execute("SELECT value FROM queue_meta WHERE key='heartbeat'").fetchone()
+        return json.loads(row['value']) if row else None
+
     @classmethod
-    def task_views(cls, db, snapshots, *, browser=False, existing_tables=None):
+    def task_views(cls, db, snapshots, *, heartbeat=None, browser=False, existing_tables=None):
         """Project committed queue state without writing or initializing the database."""
         def rows(table, *, ordered=False):
             if existing_tables is not None and table not in existing_tables:
@@ -104,6 +187,7 @@ class Control:
         controls = {row['id']: dict(row) for row in rows('controls')}
         tasks = []
         receipts = {}
+        replacements = {}
         if browser:
             actor = cls.owner()
             for row in rows('task_action_receipts', ordered=True):
@@ -112,6 +196,11 @@ class Control:
             task_id = record['id']
             task = dict(record['public'])
             internal = record['internal']
+            replacement = internal.get('timeout_replacement')
+            if replacement:
+                replacements[task_id] = replacement
+            snapshot_state = task['state']
+            task.pop('queue_stage', None)
             control = controls.get(task_id, {})
             task.update(id=task_id, digest=record['digest'], approved_at=control.get('approved_at'),
                         claimed_at=control.get('claimed_at'), position=control.get('position') or 0,
@@ -135,6 +224,12 @@ class Control:
                 task.update(state='withdrawn', withdrawn_at=version['withdrawn_at'])
             elif task_id in successors and task['state'] == 'ready':
                 task['state'] = 'superseded'
+            if task['state'] != snapshot_state:
+                task.pop('phase_updated_at', None)
+            task['phase_updated_at'] = execution_phase(task, internal)
+            task['phase'] = task.get('phase') or STATE_PHASES.get(task['state'], task['state'])
+            if not task.get('progress') and task['state'] in DELETABLE | {'starting', 'running', 'execution_unknown'}:
+                task['progress'] = archived_progress(task.get('step_records', []), task['phase_updated_at'])
             if browser and task_id not in hidden:
                 task['control_receipts'] = [receipt for receipt in receipts.get(task['id'], [])
                                             if receipt['digest'] == task['digest']]
@@ -144,6 +239,7 @@ class Control:
                     task['control_action'] = {**snapshot, 'token': token}
             tasks.append(task)
         if versions:
+            created_at = {task['id']: task.get('created_at') for task in tasks}
             ready = {task['id'] for task in tasks
                      if task['state'] == 'ready' and task['id'] not in hidden}
             latest = {}
@@ -163,39 +259,28 @@ class Control:
                             version_relation=version['relation'] if version else None,
                             successor_task_id=successors.get(task_id), latest_task_id=leaf,
                             latest_ready_id=leaf if leaf in ready else None)
+                if task['state'] == 'superseded':
+                    task['phase_updated_at'] = created_at.get(successors.get(task_id))
+        pending = sorted((task for task in tasks if task['id'] not in hidden
+                          and task['approved_at'] and not task['claimed_at'] and task['state'] in LIVE),
+                         key=lambda task: task['position'])
+        if pending:
+            resources = {r['id']: r for r in (heartbeat or {}).get('resources', [])}
+            auth = (heartbeat or {}).get('feishu_auth') or {}
+            head = pending[0]
+            pending_phase(head, resources, auth, replacements.get(head['id']))
+            for task in pending[1:]:
+                task.update(queue_stage='predecessor', phase=f"等待前序任务 {head['id']}。{head['phase']}",
+                            phase_updated_at=head['phase_updated_at'] or task['phase_updated_at'])
         return tasks
 
     def _state(self, db, *, include_deleted=False, browser=False):
         visible = '' if include_deleted else ' WHERE NOT EXISTS (SELECT 1 FROM task_deletions WHERE task_deletions.id=tasks.id)'
         rows = db.execute('SELECT id,digest,public,internal FROM tasks'+visible+' ORDER BY rowid')
         snapshots = (Store.decode(row, include_doc=False) for row in rows)
-        tasks = self.task_views(db, snapshots, browser=browser)
+        heartbeat = self.read_heartbeat(db)
+        tasks = self.task_views(db, snapshots, heartbeat=heartbeat, browser=browser)
         tasks.sort(key=lambda task: task['position'])
-        heartbeat = db.execute("SELECT value FROM queue_meta WHERE key='heartbeat'").fetchone()
-        heartbeat = json.loads(heartbeat[0]) if heartbeat else None
-        resources = {r['id']: r for r in (heartbeat or {}).get('resources', [])}
-        auth = (heartbeat or {}).get('feishu_auth') or {}
-        pending = [t for t in tasks if t['approved_at'] and not t['claimed_at'] and t['state'] in LIVE]
-        if pending:
-            head = pending[0]
-            resource = resources.get(head.get('request_uuid'), {})
-            recorded = resource.get('recorded_phase')
-            if auth.get('state') == 'blocked':
-                head.update(queue_stage='feishu_auth',
-                            phase='等待飞书本人授权，尚未投放计算。'+auth['message'])
-            elif recorded in ('submitting', 'submission_unknown'):
-                head['queue_stage'] = 'request_unknown'
-            elif resource.get('status') == 'ready' or (
-                    resource.get('status') == 'online' and
-                    -5 <= time.time()-(resource.get('telemetry') or {}).get('at', 0) < 90):
-                head['queue_stage'] = 'resource_ready'
-            elif recorded == 'submitted' and resource.get('status') == 'pending':
-                head['queue_stage'] = 'request_submitted'
-            else:
-                head['queue_stage'] = 'checking_resources'
-            reason = head.get('phase') or '正在核查 GPU 资源'
-            for task in pending[1:]:
-                task.update(queue_stage='predecessor', phase=f"等待前序任务 {head['id']}。{reason}")
         capabilities = {'task_delete': True}
         if browser:
             capabilities['task_control_receipts'] = True

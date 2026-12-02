@@ -12,6 +12,7 @@ from .platform import Markflow, PlatformError
 from .feishu import FeishuAuthError
 from .resources import allocation_closure, gpu_work_pending, published_resources, terminal_time
 from .runner import verify_handoff_outputs
+from .task_status import display_time, execution_progress
 
 from .control import Control, QueueChanged, ensure_stop_marker
 
@@ -23,11 +24,16 @@ def redact(text):
     return re.sub(r'\bsk-[A-Za-z0-9_-]{15,}', '[redacted]', text)
 
 def tail(path, limit=8000):
-    if not path.exists():
-        return ''
-    with path.open('rb') as stream:
-        stream.seek(max(0, path.stat().st_size-limit))
-        return redact(stream.read(limit).decode(errors='replace'))
+    return log_snapshot(path, limit)[0]
+
+def log_snapshot(path, limit=8000):
+    try:
+        with path.open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            stream.seek(max(0, info.st_size-limit))
+            return redact(stream.read(limit).decode(errors='replace')), display_time(info.st_mtime)
+    except FileNotFoundError:
+        return '', None
 
 class RunnerStatusError(ValueError):
     pass
@@ -79,7 +85,10 @@ class Service:
     def sync(self):
         resources = []
         for resource in published_resources(self.platform.resources).values():
-            resources.append({key: resource.get(key) for key in ['id', 'status', 'type', 'gpus', 'telemetry', 'error', 'release', 'monitor', 'recorded_phase', 'ownership']})
+            view = {key: resource.get(key) for key in ['id', 'status', 'type', 'gpus', 'telemetry', 'error', 'release', 'monitor', 'recorded_phase', 'ownership']}
+            view['probe_started_at'] = display_time((resource.get('probe') or {}).get('at'))
+            view['probe_timeout_at'] = display_time((resource.get('probe_timeout') or {}).get('at'))
+            resources.append(view)
         response = self.remote('/api/worker/sync', {'heartbeat': {
             'service': 'online', 'error': self.error, 'resources': resources,
             'resource_policy': self.store.metadata('resource_policy'), 'updated_at': now(),
@@ -144,6 +153,9 @@ class Service:
             self.save_if_changed(local, previous)
 
     def save_if_changed(self, task, previous):
+        public, old = task['public'], previous['public']
+        if any(public.get(key) != old.get(key) for key in ('state', 'phase', 'failureReason')):
+            public['phase_updated_at'] = now()
         if task != previous:
             self.store.save(task)
 
@@ -207,6 +219,8 @@ class Service:
                 return self._refresh_task(task)
             except RunnerStatusError as error:
                 public = task['public']
+                if public['state'] in TERMINAL - {'blocked'} and not internal.get('stop_requested_at'):
+                    return
                 message = str(error)+'。原文件保留供排查，原任务保持单次投放'
                 request, job = internal.get('request_uuid'), internal.get('job_uuid')
                 if request and job:
@@ -239,7 +253,7 @@ class Service:
     def record_runner(self, task, status, folder, *, best_effort_logs=False):
         internal, public = task['internal'], task['public']
         previous_steps = public.get('step_records', [])
-        public.update(state=status['state'], stage=status.get('stage', 0), step_records=status.get('steps', []), progress=None)
+        public.update(state=status['state'], stage=status.get('stage', 0), step_records=status.get('steps', []))
         if status['state'] == 'completed':
             public.pop('failureReason', None)
         if status.get('error'):
@@ -248,14 +262,19 @@ class Service:
             public['checks'][-1] = 'GPU 设备已核验'
         end = status.get('finished_at', status.get('updated_at', time.time()) if best_effort_logs else time.time())
         public['elapsed'] = str(max(0, int((end-status['started_at'])/60)))+' 分钟'
+        logs = []
         for index, step in enumerate(public['step_records']):
             try:
-                step['log'] = tail(folder/'run'/f'step-{index}.log')
+                log, updated_at = log_snapshot(folder/'run'/f'step-{index}.log')
+                step['log'] = log
+                logs.append((index, log, updated_at))
             except OSError:
                 if not best_effort_logs:
                     raise
                 if index < len(previous_steps) and previous_steps[index].get('log'):
                     step['log'] = previous_steps[index]['log']
+        runner_time = display_time(status.get('updated_at') or status.get('finished_at') or status.get('started_at'))
+        public['progress'] = execution_progress(public.get('progress'), logs, runner_time)
         if status['state'] in ['completed', 'failed'] and not internal.get('finished_recorded'):
             public['events'].append('全部步骤成功完成' if status['state'] == 'completed' else '当前步骤失败，后续步骤停止；已有产物保留')
             internal['finished_recorded'] = True
@@ -321,7 +340,8 @@ class Service:
                 job_id = matches[0]
                 if not confirmed:
                     internal.update(request_uuid=request_id, job_uuid=job_id, dispatch='submitted')
-                    public.update(state='dispatching', phase='已核对计算回执，等待执行状态')
+                    if public['state'] not in TERMINAL - {'blocked'}:
+                        public.update(state='dispatching', phase='等待 GPU 执行入口领取任务')
             else:
                 if confirmed:
                     # Late receipts may enrich results, but cannot undo the
@@ -384,6 +404,11 @@ class Service:
                 status_error = None
             except RunnerStatusError as error:
                 status, status_error = None, error
+        if (status and public['state'] in {'failed', 'interrupted'} and not recovering_job
+                and status['state'] not in {'completed', 'failed'}):
+            # A legacy terminal row can import the final runner result.
+            # A live snapshot arriving after it cannot reopen the execution.
+            status = None
         if closed and status and status['state'] == 'gpu_finished':
             self.record_runner(task, status, folder, best_effort_logs=True)
             public.update(state='execution_unknown', phase='等待 GPU 执行器交接回执',
@@ -433,7 +458,7 @@ class Service:
                     public['state'] = 'execution_unknown'
             elif public['state'] in ['starting', 'running'] and previous['public']['state'] == 'execution_unknown' and not status.get('error'):
                 public.pop('failureReason', None)
-        elif job_finished:
+        elif job_finished and public['state'] not in {'failed', 'interrupted'}:
             public.update(state='failed', failureReason='执行入口退出，尚未开始步骤。请查看任务日志。', entry_log=tail(job_folder/'output.log'))
         elif public['state'] not in TERMINAL and (
                 time.time()-internal.get('dispatched_at', job_status.get('at', 0)) > 180 or reported_closed):
@@ -806,7 +831,8 @@ class Service:
         internal.update(request_uuid=resource['id'], dispatch='submitting', argv=argv, dispatched_at=time.time(),
                         gpu_uuids=devices, return_protocol=1)
         internal['gpu_admission_sample_at'] = (resource.get('telemetry') or {}).get('at')
-        task['public'].update(state='dispatching', phase='等待 GPU 执行入口领取任务')
+        task['public'].update(state='dispatching', phase='正在提交计算，等待投放回执',
+                              request_uuid=resource['id'], phase_updated_at=now())
         atomic_json(folder/'run/approval.json', {'digest': task['digest'], 'approved_at': internal['approved_at'], 'gpu_uuids': devices})
         atomic_json(folder/'run/dispatch.json', {'task':task['id'],'digest':task['digest'],'request':resource['id'],'argv':argv})
         self.store.save(task)
@@ -817,6 +843,7 @@ class Service:
             self.refresh_task(task)
             raise
         internal.update(job_uuid=job, dispatch='submitted')
+        task['public'].update(job_uuid=job, phase='等待 GPU 执行入口领取任务', phase_updated_at=now())
         atomic_json(folder/'run/dispatch.json', {'task':task['id'],'digest':task['digest'],'request':resource['id'],'job':job,'argv':argv})
         task['public']['events'].append('复用可用 GPU，完整流程已提交；每一步成功后才进入下一步')
         self.store.save(task)
@@ -867,8 +894,9 @@ class Service:
             if not active:
                 request_id = self.platform.request(task)
                 if request_id:
-                    task['public'].update(phase='GPU 申请已保存，等待平台就绪通知', request_uuid=request_id)
-                    self.store.save(task)
+                    previous = deepcopy(task)
+                    task['public'].update(phase=f'GPU 申请 {request_id} 已保存，等待平台就绪通知', request_uuid=request_id)
+                    self.save_if_changed(task, previous)
 
     def record_release_intents(self, tasks):
         """Track the user's intent without pretending an unsupported release ran."""

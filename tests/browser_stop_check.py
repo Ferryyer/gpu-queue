@@ -27,7 +27,7 @@ with sync_playwright() as p:
     expect(page.locator('#stop-error')).to_have_text('请填写核查依据。')
     page.locator('#stop-evidence').fill('合成实例的退出回执已核对')
     page.locator('#confirm-stop').click()
-    expect(page.locator('#detail .notice')).to_contain_text('异常已结案')
+    expect(page.get_by_text('异常已结案 · 核查依据见事件', exact=True)).to_be_visible()
     page.locator('[data-detail-tab="events"]').click()
     expect(page.get_by_text('合成实例的退出回执已核对',exact=False)).to_be_visible()
     queued='GQ-'+str(2).zfill(16)
