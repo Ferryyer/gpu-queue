@@ -26,7 +26,7 @@ class ChatStartTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.clock = 1_800_000_000_000
         for change in (patch('gpuqueue.core.HOME', self.root),
                        patch('gpuqueue.chat.milliseconds', side_effect=lambda: self.clock)):
@@ -44,7 +44,7 @@ class ChatStartTests(unittest.TestCase):
         self.chat = ChatStart(self.store, self.config, self.platform)
         self.tasks = [self.submit(index) for index in (1, 2, 3)]
 
-    def submit(self, index):
+    def submit(self, index, **version):
         return self.store.submit({
             'schema_version': 1,
             'title': f'Synthetic task {index}',
@@ -52,7 +52,7 @@ class ChatStartTests(unittest.TestCase):
             'code_files': ['step.py'],
             'resources': {'type': 'H卡离线', 'gpus': index, 'estimated_hours': index / 2, 'memory_gb': 4},
             'steps': [{'argv': ['/usr/bin/python3', '{code}/step.py']}],
-        })[0]
+        }, **version)[0]
 
     def feishu_response(self, argv, *, timeout):
         expected_prefix = ['lark-cli', '--profile', '众解深算']
@@ -249,6 +249,30 @@ class ChatStartTests(unittest.TestCase):
             self.chat.confirm(batch['batch_id'])
         self.assert_no_chat_start()
         self.assertEqual(browser.state(), state)
+
+    def test_replaced_or_withdrawn_draft_invalidates_an_entire_prepared_batch(self):
+        original, withdrawn, unrelated = self.tasks
+        batch = self.chat.prepare([unrelated['id'], original['id']])
+        revised = self.submit(4, replaces=original['id'])
+        self.messages = [self.message(batch)]
+        with self.assertRaisesRegex(ControlError, '当前不可启动：'+original['id']):
+            self.chat.confirm(batch['batch_id'])
+
+        batch = self.chat.prepare([unrelated['id'], withdrawn['id']])
+        task = next(task for task in self.chat.control.state()['tasks'] if task['id'] == withdrawn['id'])
+        self.chat.control.confirm_action(withdrawn['id'], withdrawn['digest'], 'withdraw',
+                                         task['control_action']['token'])
+        self.messages = [self.message(batch)]
+        with self.assertRaisesRegex(ControlError, '当前不可启动：'+withdrawn['id']):
+            self.chat.confirm(batch['batch_id'])
+
+        self.assert_no_chat_start()
+        self.assertTrue(all(task['approved_at'] is None for task in self.chat.control.state()['tasks']))
+        fresh_batch = self.chat.prepare([revised['id']])
+        self.messages = [self.message(fresh_batch)]
+        receipt, = self.chat.confirm(fresh_batch['batch_id'])['receipts']
+        self.assertEqual(receipt['task_id'], revised['id'])
+        self.assertEqual(receipt['digest'], revised['digest'])
 
     def test_parallel_confirmation_does_not_duplicate_approvals(self):
         batch = self.prepare()

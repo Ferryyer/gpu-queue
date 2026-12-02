@@ -1,6 +1,9 @@
+export function retiredDraft(task){return ['superseded','withdrawn'].includes(task.state);}
+
 export function stepState(task,index){
  const record=task.step_records?.[index];
  if(record?.state==='completed'||task.state==='completed')return 'done';
+ if(retiredDraft(task))return 'skipped';
  if(['cancelled','stopped'].includes(task.state))return index===task.stage&&record?'stopped':'skipped';
  if(record?.state==='stopped')return 'stopped';
  if(record?.state==='failed')return 'failed';

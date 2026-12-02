@@ -268,6 +268,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     final actor = snapshot['actor'] as Map;
     final execution = attempt['job'] ?? attempt['request'] ?? attempt['claimed_at'] ?? '尚未领取';
     final description = switch (action) {
+      'withdraw' when snapshot['state'] == 'ready' => '草稿将移入历史，原快照保留。',
       'withdraw' => '任务将移出执行队列。已提交的 GPU 申请仍按平台状态处理。',
       'stop' => '服务器将请求停止这一执行尝试并核查退出。已写入的日志和产物保留。',
       _ => '记录已核实的结果和依据，保留任务状态、日志和产物。',
@@ -1028,8 +1029,24 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         .where((r) => r['id'] == QueueTarget.instance(task))
         .firstOrNull;
     final enabled = queue.connected && !queue.acting && !queue.loading;
+    final retiredDraft = QueuePresentation.retiredDraftStates.contains(task['state']);
+    final previous = task['previous_task_id'];
+    final latest = task['latest_task_id'];
+    Widget versionLink(String label, Object id) {
+      final linked = queue.tasks.where((t) => t['id'] == id).firstOrNull;
+      final text = '$label · $id';
+      if (linked == null || id == task['id']) return SelectableText(text);
+      return TextButton(
+        onPressed: () => _openTask(linked, service, queue, servers, !mobile),
+        child: Text(text),
+      );
+    }
     final control = task['control_action'];
-    final controlLabel = control is Map ? QueuePresentation.controlLabels[control['action']] : null;
+    final controlLabel = control is Map
+        ? (control['action'] == 'withdraw' && control['state'] == 'ready'
+            ? '撤回草稿'
+            : QueuePresentation.controlLabels[control['action']])
+        : null;
     final receipts = (task['control_receipts'] as List? ?? []).whereType<Map>();
     final steps = (task['step_records'] as List? ?? [])
         .cast<Map<String, dynamic>>();
@@ -1059,11 +1076,21 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
           children: [
             page('overview', [
               SelectableText(
-                '${task['name']}\n任务 ID：${task['id']}\n授权：${task['approved_at'] ?? '等待点击开始'}\n${task['description'] ?? ''}',
+                '${task['name']}\n任务 ID：${task['id']}\n授权：${task['approved_at'] ?? (retiredDraft ? '未授权' : '等待点击开始')}\n${task['description'] ?? ''}',
                 style: const TextStyle(fontSize: 12),
               ),
               const SizedBox(height: 12),
               Text(QueuePresentation.nextAction(task)),
+              if (latest != null)
+                Wrap(
+                  spacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (previous != null)
+                      versionLink(task['version_relation'] == 'retry' ? '原失败任务' : '上一版本', previous),
+                    versionLink(task['latest_ready_id'] != null ? '最新可启动版本' : '最新版本', latest),
+                  ],
+                ),
               TextButton.icon(
                 onPressed: () { Clipboard.setData(ClipboardData(text: QueuePresentation.handoff(task))); _message('已复制任务诊断摘要；不包含日志与文件路径'); },
                 icon: const Icon(Icons.copy_outlined), label: const Text('复制给 Agent 排查'),
@@ -1117,7 +1144,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
               if (task['phase'] != null && !_ended.contains(task['state']))
                 Text('${task['phase']}'),
               if (queue.snapshot['capabilities']?['task_control_receipts'] != true &&
-                  !_ended.contains(task['state']))
+                  !_ended.contains(task['state']) && !retiredDraft)
                 const Text('撤单与停止确认需要更新个人任务服务。'),
               const Divider(height: 32),
               SelectableText(

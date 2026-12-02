@@ -75,6 +75,15 @@ void main() {
     expect(QueuePresentation.requirements(task), '申请 GPU：1 张 GPU · 每卡显存：2 GB');
     expect(QueuePresentation.version(task), 'abc123');
   });
+  test('superseded and withdrawn drafts appear in history only', () {
+    for (final entry in {'superseded': '已被替代', 'withdrawn': '已撤回'}.entries) {
+      final task = <String, dynamic>{'state': entry.key};
+      expect(QueuePresentation.taskStatus(entry.key), entry.value);
+      expect(QueuePresentation.matches(task, 'history'), isTrue);
+      expect(QueuePresentation.matches(task, 'ready'), isFalse);
+      expect(QueuePresentation.matches(task, 'waiting'), isFalse);
+    }
+  });
   test('last sample is the newest real GPU timestamp, regardless of record order', () {
     final old = resource(age: 86400, status: 'closed');
     final recent = resource(age: 120, status: 'unknown');
