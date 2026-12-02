@@ -12,8 +12,8 @@ abstract final class QueuePresentation {
         'dispatching': '正在投放',
         'starting': '启动中',
         'running': '运行中',
-        'stopping': '正在停止',
-        'stopped': '已停止',
+        'stopping': '已请求停止',
+        'stopped': '已证实终止',
         'cancelled': '已取消',
         'completed': '已完成',
         'failed': '失败',
@@ -22,6 +22,18 @@ abstract final class QueuePresentation {
         'interrupted': '已中断',
       }[state] ??
       '状态待核查';
+
+  static const controlLabels = {
+    'withdraw': '撤单',
+    'stop': '停止任务',
+    'close': '异常结案',
+  };
+
+  static const controlOutcomes = {
+    'withdrawn': '撤单已确认',
+    'stop_requested': '已记录停止请求',
+    'review_closed': '异常已结案',
+  };
 
   static num? _number(Object? value) =>
       value is num && value.isFinite && value >= 0 ? value : null;

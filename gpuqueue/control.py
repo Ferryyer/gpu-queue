@@ -1,10 +1,18 @@
 """Local queue authority. Start approvals are separate from scheduler snapshots."""
+import hashlib
+import json
+import os
+import pwd
 import time
 
 from .core import Store, canonical, now, atomic_json, read_json, TERMINAL
 
 LIVE = {'ready', 'queued', 'waiting_gpu', 'checking_resources'}
 DELETABLE = {'completed', 'cancelled', 'stopped', 'failed', 'interrupted'}
+STOPPABLE = LIVE | {'dispatching', 'starting', 'running', 'execution_unknown', 'blocked'}
+MAY_EXECUTE = (STOPPABLE - LIVE) | {'stopping'}
+EXCEPTION_STATES = {'failed', 'interrupted'}
+OUTCOMES = {'withdraw': 'withdrawn', 'stop': 'stop_requested', 'close': 'review_closed'}
 
 class ControlError(RuntimeError):
     def __init__(self, message, status=409):
@@ -25,6 +33,36 @@ def ensure_stop_marker(store, task_id, digest, at):
         return
     atomic_json(path, expected)
 
+def may_execute(task, internal):
+    return bool(task['claimed_at'] or internal.get('dispatch') or internal.get('job_uuid') or
+                task['state'] in MAY_EXECUTE)
+
+def unresolved_exception(state, internal):
+    return (state in EXCEPTION_STATES and internal.get('job_uuid') and
+            not internal.get('terminal_reconciled'))
+
+def execution_attempt(task, internal):
+    return {'claimed_at': task['claimed_at'], 'dispatched_at': internal.get('dispatched_at'),
+            'request': internal.get('request_uuid'), 'job': internal.get('job_uuid'),
+            'dispatch': internal.get('dispatch')}
+
+def action_snapshot(task, internal, actor):
+    state = task['state']
+    reviewed = any(receipt['action'] == 'close' for receipt in task['control_receipts'])
+    reconciled = (internal.get('terminal_reconciled') and internal.get('job_uuid') and
+                  internal.get('dispatch') not in {'submitting', 'unknown'})
+    if not reviewed and (state == 'stopped' and task['stopped_at'] or
+                         state in EXCEPTION_STATES and reconciled):
+        action = 'close'
+    elif not task['stop_requested_at'] and (state in STOPPABLE or unresolved_exception(state, internal)):
+        action = 'stop' if may_execute(task, internal) else 'withdraw'
+    else:
+        return None
+    return {'task': task['id'], 'digest': task['digest'], 'state': state, 'action': action,
+            'approved_at': task['approved_at'], 'stop_requested_at': task['stop_requested_at'],
+            'stopped_at': task['stopped_at'], 'attempt': execution_attempt(task, internal),
+            'actor': actor}
+
 class Control:
     def __init__(self, store=None):
         self.store = store or Store()
@@ -39,12 +77,19 @@ class Control:
             db.execute("INSERT OR IGNORE INTO queue_meta VALUES ('revision','0')")
             db.execute('CREATE TABLE IF NOT EXISTS queue_audit (id INTEGER PRIMARY KEY,task_id TEXT,action TEXT NOT NULL,at TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS task_deletions (id TEXT PRIMARY KEY REFERENCES tasks(id),digest TEXT NOT NULL,deleted_at TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS task_action_receipts (token TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),receipt TEXT NOT NULL)')
+            db.execute('CREATE INDEX IF NOT EXISTS task_action_receipts_task ON task_action_receipts(task_id)')
+
+    @staticmethod
+    def owner():
+        uid = os.geteuid()
+        return {'uid': uid, 'account': pwd.getpwuid(uid).pw_name}
 
     @staticmethod
     def revision(db):
         return int(db.execute("SELECT value FROM queue_meta WHERE key='revision'").fetchone()[0])
 
-    def _state(self, db, *, include_deleted=False):
+    def _state(self, db, *, include_deleted=False, browser=False):
         visible = '' if include_deleted else ' WHERE NOT EXISTS (SELECT 1 FROM task_deletions WHERE task_deletions.id=tasks.id)'
         rows = db.execute('''
             SELECT tasks.*, controls.approved_at, controls.claimed_at, controls.stop_at,
@@ -53,25 +98,36 @@ class Control:
             FROM tasks LEFT JOIN controls ON tasks.id=controls.id
         '''+visible+' ORDER BY position,tasks.rowid').fetchall()
         tasks = []
-        import json
+        receipts = {}
+        if browser:
+            actor = self.owner()
+            for row in db.execute('SELECT task_id,receipt FROM task_action_receipts ORDER BY rowid'):
+                receipts.setdefault(row['task_id'], []).append(json.loads(row['receipt']))
         for row in rows:
             task = json.loads(row['public'])
             internal = json.loads(row['internal'])
+            task.update(digest=row['digest'], approved_at=row['approved_at'], claimed_at=row['claimed_at'], position=row['position'], stop_requested_at=row['stop_at'], stopped_at=row['stopped_at'])
             if row['approved_at'] and task['state'] == 'ready':
                 task['state'] = 'queued'
             if row['claimed_at'] and task['state'] in LIVE:
                 task['state'] = 'dispatching'
             if row['stop_at'] and task['state'] != 'completed':
                 was_stopping = task['state'] == 'stopping'
-                may_execute = (row['claimed_at'] or internal.get('dispatch') or
-                               internal.get('job_uuid') or task['state'] == 'blocked')
-                task['state'] = 'stopped' if row['stopped_at'] else 'stopping' if may_execute else 'cancelled'
+                # Persisted cancellations stay cancelled across scheduler syncs.
+                task['state'] = ('stopped' if row['stopped_at'] else 'stopping'
+                                 if may_execute(task, internal) else 'cancelled')
                 if task['state'] == 'stopping' and (not was_stopping or not task.get('phase')):
                     task['phase'] = '停止状态待核查：'+task.get('failureReason', '原计算执行状态尚未确认')
-            task.update(digest=row['digest'], approved_at=row['approved_at'], claimed_at=row['claimed_at'], position=row['position'], stop_requested_at=row['stop_at'], stopped_at=row['stopped_at'])
             if row['approval_receipt_id']:
                 task['approval_receipt_id'] = row['approval_receipt_id']
                 task['approval_digest'] = row['approval_digest']
+            if browser:
+                task['control_receipts'] = [receipt for receipt in receipts.get(task['id'], [])
+                                            if receipt['digest'] == task['digest']]
+                snapshot = action_snapshot(task, internal, actor)
+                if snapshot:
+                    token = hashlib.sha256(canonical(snapshot).encode()).hexdigest()
+                    task['control_action'] = {**snapshot, 'token': token}
             tasks.append(task)
         heartbeat = db.execute("SELECT value FROM queue_meta WHERE key='heartbeat'").fetchone()
         heartbeat = json.loads(heartbeat[0]) if heartbeat else None
@@ -98,14 +154,16 @@ class Control:
             reason = head.get('phase') or '正在核查 GPU 资源'
             for task in pending[1:]:
                 task.update(queue_stage='predecessor', phase=f"等待前序任务 {head['id']}。{reason}")
-        return {'revision': self.revision(db), 'tasks': tasks, 'heartbeat': heartbeat, 'capabilities': {'task_delete': True}}
+        capabilities = {'task_delete': True}
+        if browser:
+            capabilities['task_control_receipts'] = True
+        return {'revision': self.revision(db), 'tasks': tasks, 'heartbeat': heartbeat, 'capabilities': capabilities}
 
     def _check_delete(self, db, task):
-        import json
         row = db.execute('SELECT internal FROM tasks WHERE id=?', (task['id'],)).fetchone()
         internal = json.loads(row['internal'])
-        if (internal.get('dispatch') in {'submitting', 'unknown'} and not
-                (task['stop_requested_at'] and task['stopped_at'])):
+        if ((internal.get('dispatch') in {'submitting', 'unknown'} or unresolved_exception(task['state'], internal))
+                and not (task['stop_requested_at'] and task['stopped_at'])):
             raise ControlError('执行状态尚未确认，不能删除此任务')
         if task['state'] not in DELETABLE and not (
                 task['state'] == 'ready' and not task['approved_at'] and not task['claimed_at']):
@@ -119,7 +177,7 @@ class Control:
                        (task['id'], 'delete_record:'+task['digest'], at))
         if tasks:
             db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
-        return self._state(db)
+        return self._state(db, browser=True)
 
     def delete(self, task_id, digest):
         with self.store.connect() as db:
@@ -130,7 +188,7 @@ class Control:
             if row['digest'] != digest:
                 raise ControlError('任务版本已变化，请刷新后重试')
             if db.execute('SELECT 1 FROM task_deletions WHERE id=?', (task_id,)).fetchone():
-                return self._state(db)
+                return self._state(db, browser=True)
             task = next(t for t in self._state(db)['tasks'] if t['id'] == task_id)
             self._check_delete(db, task)
             return self._delete_records(db, [task])
@@ -160,12 +218,12 @@ class Control:
     def state(self):
         with self.store.connect() as db:
             db.execute('BEGIN')
-            return self._state(db)
+            return self._state(db, browser=True)
 
     def start(self, task_id, digest):
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            state = self._state(db)
+            state = self._state(db, browser=True)
             task = next((t for t in state['tasks'] if t['id'] == task_id), None)
             if not task:
                 raise ControlError('任务不存在', 404)
@@ -179,7 +237,7 @@ class Control:
                 raise ControlError('只有准备完成的任务可以启动')
             position = max((t['position'] for t in state['tasks']), default=0) + 1
             self._approve(db, task_id, digest, position, now())
-            return self._state(db)
+            return self._state(db, browser=True)
 
     @staticmethod
     def _approve(db, task_id, digest, position, at, receipt_id=None):
@@ -208,7 +266,7 @@ class Control:
                 db.execute('UPDATE controls SET position=? WHERE id=?', (position, task_id))
             db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
             db.execute('INSERT INTO queue_audit(action,at) VALUES (?,?)', ('browser_reorder:'+canonical(ids), now()))
-            return self._state(db)
+            return self._state(db, browser=True)
 
     def claim(self, task_id, digest, revision):
         with self.store.connect() as db:
@@ -240,9 +298,10 @@ class Control:
             return self._state(db, include_deleted=True)
 
     def stop(self, task_id, digest):
+        """Trusted local entry point. Browser requests use confirm_action."""
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            state = self._state(db)
+            state = self._state(db, browser=True)
             task = next((t for t in state['tasks'] if t['id'] == task_id), None)
             if not task:
                 raise ControlError('任务不存在', 404)
@@ -252,20 +311,73 @@ class Control:
                 return state
             at = task['stop_requested_at'] or now()
             if not task['stop_requested_at']:
-                db.execute('INSERT INTO controls(id,stop_at) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET stop_at=excluded.stop_at', (task_id, at))
-                db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
-                db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)', (task_id, 'browser_stop:'+digest, at))
+                self._request_stop(db, task_id, digest, at)
         # Live control marker, separate from the immutable approved code.
         ensure_stop_marker(self.store, task_id, digest, at)
         return self.state()
 
-    def confirm_stop(self, task_id, digest):
+    @staticmethod
+    def _request_stop(db, task_id, digest, at):
+        db.execute('INSERT INTO controls(id,stop_at) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET stop_at=excluded.stop_at',
+                   (task_id, at))
+        db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
+        db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)',
+                   (task_id, 'browser_stop:'+digest, at))
+
+    def confirm_action(self, task_id, digest, action, token, evidence=None):
+        if action not in OUTCOMES or not isinstance(token, str) or len(token) != 64:
+            raise ControlError('需要本人确认当前任务状态，请刷新详情', 400)
+        if action == 'close':
+            if not isinstance(evidence, str) or not 1 <= len(evidence.strip()) <= 500 or '\0' in evidence:
+                raise ControlError('请填写核查依据（1–500 字符）', 400)
+            evidence = evidence.strip()
+        elif evidence is not None:
+            raise ControlError('当前操作无需核查说明', 400)
+        with self.store.connect() as db:
+            # Claim uses the same write lock. A withdrawal cannot change into
+            # a stop request if the scheduler claims the task first.
+            db.execute('BEGIN IMMEDIATE')
+            saved = db.execute('SELECT receipt FROM task_action_receipts WHERE token=? AND task_id=?',
+                               (token, task_id)).fetchone()
+            if saved:
+                receipt = json.loads(saved['receipt'])
+                if (receipt['digest'] != digest or receipt['action'] != action or
+                        receipt['actor'] != self.owner() or receipt.get('evidence') != evidence):
+                    raise QueueChanged('已确认的操作与本次请求不一致，请刷新详情')
+            else:
+                state = self._state(db, browser=True)
+                task = next((task for task in state['tasks'] if task['id'] == task_id), None)
+                if not task:
+                    raise ControlError('任务不存在', 404)
+                snapshot = task.get('control_action')
+                if not snapshot or (digest, action, token) != (task['digest'], snapshot['action'], snapshot['token']):
+                    raise QueueChanged('任务状态或执行尝试已变化，请刷新后重新确认')
+                at = now()
+                receipt = {**snapshot, 'at': at, 'outcome': OUTCOMES[action]}
+                if action == 'close':
+                    receipt['evidence'] = evidence
+                    db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
+                else:
+                    self._request_stop(db, task_id, digest, at)
+                db.execute('INSERT INTO task_action_receipts VALUES (?,?,?)', (token, task_id, canonical(receipt)))
+                db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)',
+                           (task_id, 'owner_'+action+':'+token, at))
+        if action != 'close':
+            ensure_stop_marker(self.store, task_id, digest, receipt['at'])
+        return {**self.state(), 'receipt': receipt}
+
+    def confirm_stop(self, task_id, digest, *, stop_at=None, evidence=None):
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT tasks.digest,controls.stop_at FROM tasks JOIN controls ON tasks.id=controls.id WHERE tasks.id=?', (task_id,)).fetchone()
-            if not row or row['digest'] != digest or not row['stop_at']:
+            row = db.execute('SELECT tasks.digest,controls.stop_at,controls.stopped_at FROM tasks JOIN controls ON tasks.id=controls.id WHERE tasks.id=?', (task_id,)).fetchone()
+            if not row or row['digest'] != digest or not row['stop_at'] or (stop_at is not None and row['stop_at'] != stop_at):
                 raise ControlError('没有对应的网页停止请求')
-            db.execute('UPDATE controls SET stopped_at=COALESCE(stopped_at,?) WHERE id=?', (now(),task_id))
+            if not row['stopped_at']:
+                at = now()
+                db.execute('UPDATE controls SET stopped_at=? WHERE id=?', (at, task_id))
+                proof = {'stop_at': row['stop_at'], **(evidence or {})}
+                db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)',
+                           (task_id, 'worker_stop_confirmed:'+canonical(proof), at))
 
     def import_snapshot(self, snapshot):
         """One-shot migration; never replace subsequent local browser decisions."""

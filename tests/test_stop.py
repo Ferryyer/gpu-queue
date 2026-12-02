@@ -89,6 +89,143 @@ while True:time.sleep(.1)
         platform=Mock();platform.resources={};service=Service({},self.store,platform)
         service.tick();platform.request.assert_not_called();platform.submit_job.assert_not_called();platform.select.assert_not_called()
         self.assertEqual(self.store.get(self.task['id'])['public']['state'],'cancelled')
+
+    def owner_action(self, snapshot, evidence=None):
+        return self.control.confirm_action(snapshot['task'], snapshot['digest'], snapshot['action'],
+                                           snapshot['token'], evidence)
+
+    def test_owner_withdrawal_wins_race_with_executor_claim(self):
+        task_id, digest = self.task['id'], self.task['digest']
+        snapshot = self.control.start(task_id, digest)['tasks'][0]['control_action']
+        platform = Mock(resources={})
+
+        def select_after_withdrawal(*args):
+            receipt = self.owner_action(snapshot)['receipt']
+            self.assertEqual(receipt['outcome'], 'withdrawn')
+            self.assertIsNone(receipt['attempt']['claimed_at'])
+            return ({'id': 'synthetic-request'}, ['synthetic-device']), ''
+
+        platform.select.side_effect = select_after_withdrawal
+        Service({}, self.store, platform).cycle()
+        platform.select.assert_called_once()
+        platform.submit_job.assert_not_called()
+        platform.request.assert_not_called()
+        state = self.control.state()['tasks'][0]
+        self.assertEqual(state['state'], 'cancelled')
+        self.assertIsNone(state['claimed_at'])
+
+    def test_executor_claim_invalidates_withdrawal_and_owner_is_bound(self):
+        task_id, digest = self.task['id'], self.task['digest']
+        queued = self.control.start(task_id, digest)
+        withdrawal = queued['tasks'][0]['control_action']
+        self.control.claim(task_id, digest, queued['revision'])
+        with self.assertRaises(QueueChanged):
+            self.owner_action(withdrawal)
+        stop_request = self.control.state()['tasks'][0]['control_action']
+        self.assertEqual(stop_request['action'], 'stop')
+        self.assertIsNotNone(stop_request['attempt']['claimed_at'])
+        with patch.object(Control, 'owner', return_value={'uid': -1, 'account': 'other-owner'}):
+            with self.assertRaises(QueueChanged):
+                self.owner_action(stop_request)
+        task = self.store.get(task_id)
+        task['internal'].update(request_uuid='synthetic-request', job_uuid='synthetic-job', dispatch='submitted')
+        self.store.save(task)
+        with self.assertRaises(QueueChanged):
+            self.owner_action(stop_request)
+        self.assertFalse((self.folder/'run/stop.json').exists())
+
+    def test_owner_stop_replays_after_lost_response_and_rejects_old_attempt_proof(self):
+        self.approve_claim()
+        task = self.store.get(self.task['id'])
+        task['internal'].update(request_uuid='synthetic-request', job_uuid='current-job', dispatch='submitted')
+        task['public']['state'] = 'running'
+        self.store.save(task)
+        snapshot = self.control.state()['tasks'][0]['control_action']
+        with patch('gpuqueue.control.ensure_stop_marker', side_effect=OSError('simulated lost response')):
+            with self.assertRaises(OSError):
+                self.owner_action(snapshot)
+        self.control = Control(Store(self.store.root))
+        result = self.owner_action(snapshot)
+        receipt = result['receipt']
+        self.assertEqual(receipt['attempt']['job'], 'current-job')
+        self.assertEqual(receipt['outcome'], 'stop_requested')
+        self.assertEqual(result['tasks'][0]['state'], 'stopping')
+        self.assertEqual(self.owner_action(snapshot)['receipt'], receipt)
+        self.assertEqual(read_json(self.folder/'run/stop.json')['at'], receipt['at'])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM task_action_receipts').fetchone()[0], 1)
+        with self.assertRaises(ControlError):
+            self.control.confirm_stop(task['id'], task['digest'], stop_at='stale-stop')
+
+        jobs = self.root/'jobs'; jobs.mkdir()
+        platform = Mock(resources={})
+        platform.job_folder.return_value = jobs
+        platform.submit_job.side_effect = RuntimeError('stop delivery acknowledgement lost')
+        service = Service({}, self.store, platform)
+        service.cycle()
+        self.assertEqual(self.control.state()['tasks'][0]['state'], 'stopping')
+        proof = dict(state='stopped', task=task['id'], digest=task['digest'], stop_at=receipt['at'],
+                     uid=os.getuid(), request='synthetic-request', job='old-job')
+        atomic_json(self.folder/'run/stop-result.json', proof)
+        Service({}, Store(self.store.root), platform).cycle()
+        platform.submit_job.assert_called_once()
+        self.assertEqual(self.control.state()['tasks'][0]['state'], 'stopping')
+        atomic_json(self.folder/'run/stop-result.json', {**proof, 'job': 'current-job'})
+        service.cycle()
+        stopped = self.control.state()['tasks'][0]
+        self.assertEqual(stopped['state'], 'stopped')
+        self.assertEqual(stopped['control_receipts'], [receipt])
+        self.assertIsNotNone(stopped['stopped_at'])
+        self.assertEqual(self.owner_action(snapshot)['receipt'], receipt)
+
+    def test_owner_closes_only_reconciled_exception_and_keeps_execution_artifacts(self):
+        self.approve_claim()
+        task = self.store.get(self.task['id'])
+        task['internal'].update(request_uuid='synthetic-request', job_uuid='synthetic-job', dispatch='submitted')
+        task['public']['state'] = 'interrupted'
+        self.store.save(task)
+        atomic_json(self.folder/'run/status.json', {'state':'interrupted','started_at':1,'finished_at':2})
+        log = self.folder/'run/step-0.log'
+        output = self.folder/'outputs/kept.txt'
+        log.write_text('synthetic log')
+        output.write_text('synthetic result')
+        jobs = self.root/'jobs'; jobs.mkdir()
+        platform = Mock(resources={})
+        platform.job_folder.return_value = jobs
+        atomic_json(jobs/'synthetic-job/status.json', {'state':'running'})
+        service = Service({}, self.store, platform)
+        service.cycle()
+        task = self.store.get(task['id'])
+        self.assertEqual(Markflow.select(platform, task, [task])[1], '原任务执行状态待核查，暂不增加并行')
+        unsettled = self.control.state()['tasks'][0]['control_action']
+        self.assertEqual(unsettled['action'], 'stop')
+        with self.assertRaises(ControlError):
+            self.control.delete(task['id'], task['digest'])
+        with self.assertRaises(QueueChanged):
+            self.owner_action({**unsettled, 'action':'close'}, 'unverified')
+
+        atomic_json(jobs/'synthetic-job/status.json', {'state':'finished'})
+        service.cycle()
+        confirmed = self.control.state()['tasks'][0]['control_action']
+        self.assertEqual(confirmed['action'], 'close')
+        with self.assertRaises(ControlError):
+            self.owner_action(confirmed, ' ')
+        receipt = self.owner_action(confirmed, 'Matched terminal job status')['receipt']
+        self.assertEqual(receipt['outcome'], 'review_closed')
+        self.control = Control(Store(self.store.root))
+        self.assertEqual(self.owner_action(confirmed, 'Matched terminal job status')['receipt'], receipt)
+        with self.assertRaises(QueueChanged):
+            self.owner_action(confirmed, 'Different evidence')
+        saved = self.control.state()['tasks'][0]
+        self.assertEqual(saved['state'], 'interrupted')
+        self.assertEqual(saved['control_receipts'], [receipt])
+        self.assertNotIn('control_action', saved)
+        self.control.delete(saved['id'], saved['digest'])
+        self.assertEqual(self.owner_action(confirmed, 'Matched terminal job status')['receipt'], receipt)
+        self.assertEqual(log.read_text(), 'synthetic log')
+        self.assertEqual(output.read_text(), 'synthetic result')
+        platform.submit_job.assert_not_called()
+        platform.request.assert_not_called()
     @unittest.skipUnless(hasattr(os,'pidfd_open') and hasattr(signal,'pidfd_send_signal'),'pidfds unavailable')
     def test_legacy_stop_kills_its_tree_but_preserves_unrelated_process_and_outputs(self):
         self.approve_claim();p,child,argv=self.cpu_tree()
@@ -728,5 +865,14 @@ while True:time.sleep(.1)
                 self.service.process_stop(task)
                 self.assertEqual(self.platform.submit_job.call_count, 1)
                 self.assertEqual(task['public']['state'], expected)
+                if branch == 'allocation_closed':
+                    with self.store.connect() as db:
+                        action = db.execute(
+                            "SELECT action FROM queue_audit WHERE action LIKE 'worker_stop_confirmed:%'"
+                        ).fetchone()[0]
+                    evidence = json.loads(action.split(':', 1)[1])
+                    self.assertEqual(evidence['source'], 'allocation_closed')
+                    self.assertEqual(evidence['request'], 'original-request')
+                    self.assertEqual(evidence['job'], 'original-compute')
 
 if __name__=='__main__':unittest.main()

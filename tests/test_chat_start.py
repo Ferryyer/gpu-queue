@@ -126,6 +126,29 @@ class ChatStartTests(unittest.TestCase):
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM queue_audit WHERE action LIKE 'chat_start:%'").fetchone()[0], 2)
 
+    def test_withdrawal_rechecks_chat_approval_and_preserves_both_receipts(self):
+        control = Control(self.store)
+        task_id, digest = self.tasks[0]['id'], self.tasks[0]['digest']
+        before = next(task for task in control.state()['tasks'] if task['id'] == task_id)
+        batch = self.prepare()
+        self.messages = [self.message(batch)]
+        result = self.chat.confirm(batch['batch_id'])
+        approval = result['receipts'][0]
+
+        with self.assertRaises(QueueChanged):
+            control.confirm_action(task_id, digest, 'withdraw', before['control_action']['token'])
+
+        queued = next(task for task in control.state()['tasks'] if task['id'] == task_id)
+        self.assertEqual(queued['state'], 'queued')
+        self.assertEqual(queued['approval_receipt_id'], approval['receipt_id'])
+        withdrawn = control.confirm_action(task_id, digest, 'withdraw', queued['control_action']['token'])
+        cancelled = next(task for task in withdrawn['tasks'] if task['id'] == task_id)
+        self.assertEqual(cancelled['state'], 'cancelled')
+        self.assertEqual(cancelled['control_receipts'][0], withdrawn['receipt'])
+        self.assertEqual(self.chat.receipt(approval['receipt_id']), approval)
+        with self.assertRaises(QueueChanged):
+            control.claim(task_id, digest, withdrawn['revision'])
+
     def test_wrong_sender_or_chat_ambiguous_edited_recalled_and_forwarded_messages(self):
         batch = self.prepare()
         wrong_sender = dict(id='ou_other', sender_type='user', id_type='open_id')

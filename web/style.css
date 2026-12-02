@@ -88,6 +88,9 @@ button:disabled{opacity:1;color:#76736e;background:#efede7;cursor:default}
 dialog{max-height:calc(100dvh - 32px);overflow:auto;background:#fdfcf9}
 dialog p{font-size:14px;line-height:1.8}dialog pre{font-size:12px}
 .stop-actions{flex-wrap:wrap;align-items:center}.stop-actions .button{margin-top:0}
+#stop-dialog p,#detail .check-row{overflow-wrap:anywhere}
+#stop-evidence{display:block;width:100%;box-sizing:border-box;margin:6px 0 14px;font:inherit;resize:vertical}
+#stop-error{color:#9d453a}
 .integration-flow{flex-wrap:wrap;font-size:12px}
 @media(min-width:1500px){.workbench{grid-template-columns:minmax(0,1fr) 405px}}
 @media(max-width:1100px){.workbench{grid-template-columns:minmax(0,1fr)}.detail-panel{position:static}.detail-summary{grid-template-columns:repeat(4,minmax(0,1fr))}}

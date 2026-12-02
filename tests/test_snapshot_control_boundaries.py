@@ -186,14 +186,18 @@ class LocalControlFixture(unittest.TestCase):
 
     def initialization_sql(self):
         return [sql for sql in self.store.statements if sql.upper().startswith((
-            'CREATE TABLE', 'ALTER TABLE', 'PRAGMA TABLE_INFO', 'INSERT OR IGNORE INTO QUEUE_META'))]
+            'CREATE TABLE', 'CREATE INDEX', 'ALTER TABLE', 'PRAGMA TABLE_INFO',
+            'INSERT OR IGNORE INTO QUEUE_META'))]
 
 class LocalControlTests(LocalControlFixture):
     def test_lazy_initialization_then_zero_ddl_across_cycles_claim_and_stop(self):
         self.assertIsNone(self.service._control)
         self.store.statements.clear()
         self.service.sync()
-        self.assertEqual(len([sql for sql in self.initialization_sql() if sql.startswith('CREATE TABLE')]), 4)
+        tables = [sql.split('(')[0].split()[-1] for sql in self.initialization_sql()
+                  if sql.startswith('CREATE TABLE')]
+        self.assertCountEqual(tables, ['controls', 'queue_meta', 'queue_audit', 'task_deletions',
+                                       'task_action_receipts'])
         browser = Control(self.store)
         self.store.statements.clear()
         for _ in range(3):
@@ -218,7 +222,9 @@ class LocalControlTests(LocalControlFixture):
         self.platform.request.assert_not_called()
         self.platform.submit_job.assert_not_called()
         with self.store.connect() as db:
-            self.assertEqual(db.execute('SELECT COUNT(*) FROM queue_audit').fetchone()[0], 2)
+            actions = [row[0].split(':', 1)[0] for row in db.execute(
+                'SELECT action FROM queue_audit ORDER BY id')]
+            self.assertEqual(actions, ['browser_start', 'browser_stop', 'worker_stop_confirmed'])
         restarted = Service({}, self.store, self.platform)
         restarted.sync()
         self.assertIsNot(restarted.control, self.service.control)

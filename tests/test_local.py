@@ -118,12 +118,16 @@ class LocalTests(unittest.TestCase):
             self.assertEqual(request('POST','/api/submit',{},headers)[0],404)
             self.assertEqual(request('POST',path,{'digest':'0'*64},headers)[0],200)
             self.assertTrue(next(t for t in self.control.state()['tasks'] if t['id']==self.ids[0])['approved_at'])
-            stop_path='/api/tasks/'+self.ids[0]+'/stop'
+            stop_path='/api/tasks/'+self.ids[0]+'/withdraw'
             forbidden={**headers,'Origin':'http://evil.example'}
-            self.assertEqual(request('POST',stop_path,{'digest':'0'*64},forbidden)[0],403)
-            self.assertEqual(request('POST',stop_path,{'digest':'bad'},headers)[0],409)
-            status,body=request('POST',stop_path,{'digest':'0'*64},headers)
+            pending=next(t for t in self.control.state()['tasks'] if t['id']==self.ids[0])['control_action']
+            payload={'digest':pending['digest'],'confirmation':pending['token']}
+            self.assertEqual(request('POST',stop_path,payload,forbidden)[0],403)
+            self.assertEqual(request('POST',stop_path,{'digest':'0'*64},headers)[0],400)
+            self.assertEqual(request('POST',stop_path,{**payload,'digest':'bad'},headers)[0],409)
+            status,body=request('POST',stop_path,payload,headers)
             self.assertEqual(status,200)
+            self.assertEqual(json.loads(body)['receipt']['outcome'],'withdrawn')
             stopped=next(t for t in json.loads(body)['tasks'] if t['id']==self.ids[0])
             self.assertEqual(stopped['state'],'cancelled')
             delete_path='/api/tasks/'+self.ids[0]+'/delete'
@@ -137,15 +141,19 @@ class LocalTests(unittest.TestCase):
             task['public'].update(phase='等待 GPU 执行入口领取任务',failureReason='无法唯一确认原计算回执')
             task['internal']['dispatch']='unknown';self.store.save(task)
             stop_path='/api/tasks/'+self.ids[1]+'/stop'
-            self.assertEqual(request('POST',stop_path,{'digest':'stale'},headers)[0],409)
-            status,body=request('POST',stop_path,{'digest':'1'*64},headers)
+            pending=next(t for t in self.control.state()['tasks'] if t['id']==self.ids[1])['control_action']
+            payload={'digest':pending['digest'],'confirmation':pending['token']}
+            self.assertEqual(request('POST',stop_path,{**payload,'digest':'stale'},headers)[0],409)
+            status,body=request('POST',stop_path,payload,headers)
             self.assertEqual(status,200)
+            self.assertEqual(json.loads(body)['receipt']['outcome'],'stop_requested')
             stopped=next(t for t in json.loads(body)['tasks'] if t['id']==self.ids[1])
             self.assertEqual(stopped['state'],'stopping')
             self.assertIn('停止状态待核查',stopped['phase'])
             self.assertIn('无法唯一确认原计算回执',stopped['phase'])
             self.assertNotIn('等待 GPU 执行入口',stopped['phase'])
-            _,again=request('POST',stop_path,{'digest':'1'*64},headers)
+            _,again=request('POST',stop_path,payload,headers)
+            self.assertEqual(json.loads(again)['receipt'],json.loads(body)['receipt'])
             self.assertEqual(next(t for t in json.loads(again)['tasks'] if t['id']==self.ids[1])['stop_requested_at'],stopped['stop_requested_at'])
             self.assertEqual(request('POST','/api/tasks/'+self.ids[1]+'/delete',{'digest':'1'*64},headers)[0],409)
         finally:
