@@ -42,6 +42,18 @@ def runner_status(path):
         # Keep the corrupt file intact and distinguish it from a missing file.
         raise RunnerStatusError('任务执行状态文件不可读，状态待核查（'+type(error).__name__+'）') from error
 
+def execution_check(request, job):
+    return (f'请在 CPU 运行 mf-gpu status {request}，核对作业 {job}，'
+            '并在飞书核查同一申请的回收通知。')
+
+def allocation_closure(resource, request):
+    if not request or resource.get('status') != 'closed' or resource.get('id', request) != request:
+        return None
+    evidence = resource.get('closure', {'source': 'recorded_closure', 'request': request})
+    if isinstance(evidence, dict) and evidence.get('request') == request:
+        return evidence
+    return None
+
 class Service:
     def __init__(self, config, store=None, platform=None):
         self.config = config
@@ -145,10 +157,30 @@ class Service:
                           internal.get('dispatch') in {'submitting', 'submitted'})
             if (marker.get('task') != task['id'] or marker.get('digest') != task['digest'] or
                     dispatched and request and marker.get('request') != request or
+                    marker.get('job') and internal.get('job_uuid') and marker['job'] != internal['job_uuid'] or
                     argv and marker.get('argv') != argv):
                 return None, None
             request, argv = marker.get('request'), argv or marker.get('argv')
         return request, argv
+
+    def execution_identity(self, task, request, job):
+        if not request or not job:
+            return None
+        try:
+            original, expected = self.original_dispatch(task)
+            if original != request:
+                return None
+            spec_path = self.platform.job_folder(request)/(job+'.json')
+            missing = object()
+            receipt = read_json(spec_path, missing)
+            # The saved dispatch tuple also covers older jobs without a
+            # retained spec. A present spec must agree with the original argv.
+            if receipt is not missing and (not isinstance(receipt, dict) or
+                                           not expected or receipt.get('argv') != expected):
+                return None
+        except (OSError, ValueError, TypeError):
+            return None
+        return {'digest': task['digest'], 'request': request, 'job': job}
 
     def refresh_task(self, task):
         internal = task['internal']
@@ -161,13 +193,19 @@ class Service:
                                  (task['id'], task['digest'], internal['stop_requested_at'])).fetchone()
             if row and row['stopped_at']:
                 internal['stop_confirmed'] = True
+        if (internal.get('execution_closure') and task['public']['state'] == 'interrupted'
+                and not internal.get('stop_confirmed')):
+            return self.refresh_closed_result(task)
         if not internal.get('stop_confirmed'):
             previous = deepcopy(task)
             try:
                 return self._refresh_task(task)
             except RunnerStatusError as error:
                 public = task['public']
-                message = str(error)+'；不会自动重跑，原文件保留供排查'
+                message = str(error)+'。原文件保留供排查，原任务保持单次投放'
+                request, job = internal.get('request_uuid'), internal.get('job_uuid')
+                if request and job:
+                    message += '。缺少可核验的执行终止回执。'+execution_check(request, job)
                 if public.get('result_refresh_error') != message:
                     public['events'].append(message)
                 public.update(state='stopping' if internal.get('stop_requested_at') else 'execution_unknown',
@@ -192,6 +230,62 @@ class Service:
             self.save_if_changed(task, previous)
         else:
             task.update(candidate)
+
+    def record_runner(self, task, status, folder, *, best_effort_logs=False):
+        internal, public = task['internal'], task['public']
+        previous_steps = public.get('step_records', [])
+        public.update(state=status['state'], stage=status.get('stage', 0), step_records=status.get('steps', []), progress=None)
+        if status['state'] == 'completed':
+            public.pop('failureReason', None)
+        if status.get('error'):
+            public['failureReason'] = redact(status['error'])[:1200]
+        if status.get('gpu_verified') and public.get('checks'):
+            public['checks'][-1] = 'GPU 设备已核验'
+        end = status.get('finished_at', status.get('updated_at', time.time()) if best_effort_logs else time.time())
+        public['elapsed'] = str(max(0, int((end-status['started_at'])/60)))+' 分钟'
+        for index, step in enumerate(public['step_records']):
+            try:
+                step['log'] = tail(folder/'run'/f'step-{index}.log')
+            except OSError:
+                if not best_effort_logs:
+                    raise
+                if index < len(previous_steps) and previous_steps[index].get('log'):
+                    step['log'] = previous_steps[index]['log']
+        if status['state'] in ['completed', 'failed'] and not internal.get('finished_recorded'):
+            public['events'].append('全部步骤成功完成' if status['state'] == 'completed' else '当前步骤失败，后续步骤停止；已有产物保留')
+            internal['finished_recorded'] = True
+
+    def record_closed_runner(self, task, status, folder):
+        if not status:
+            return False
+        candidate = deepcopy(task)
+        candidate['public'].pop('failureReason', None)
+        try:
+            self.record_runner(candidate, status, folder, best_effort_logs=True)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return False
+        task['public'].update(candidate['public'])
+        if 'failureReason' not in candidate['public']:
+            task['public'].pop('failureReason', None)
+        task['internal'].update(candidate['internal'])
+        return True
+
+    def refresh_closed_result(self, task):
+        internal, public = task['internal'], task['public']
+        folder = self.store.root/'tasks'/task['id']
+        try:
+            status = runner_status(folder/'run/status.json')
+        except RunnerStatusError:
+            return
+        if not status or status['state'] not in ['completed', 'failed']:
+            return
+        request, job = internal.get('request_uuid'), internal.get('job_uuid')
+        if self.execution_identity(task, request, job) != internal['execution_closure']['identity']:
+            return
+        previous = deepcopy(task)
+        if self.record_closed_runner(task, status, folder):
+            public['phase'] = '已收到原任务的最终执行结果'
+            self.save_if_changed(task, previous)
 
     def _refresh_task(self, task):
         internal, public = task['internal'], task['public']
@@ -233,54 +327,90 @@ class Service:
                         if step.get('state') == 'running': step['state'] = 'stopped'
                 else:
                     internal['dispatch'] = 'unknown'
+                    reason = 'GPU 提交曾中断，无法唯一确认原作业回执。自动重试已停止'
+                    if request_id:
+                        reason += f'。请在 CPU 运行 mf-gpu status {request_id}，并在飞书核查同一申请的回收通知。'
                     public.update(state='stopping' if internal.get('stop_requested_at') else 'blocked',
-                                  failureReason='GPU 提交曾中断，无法唯一确认回执；已停止自动重试')
+                                  failureReason=reason)
                 self.save_if_changed(task, previous)
                 return
-        if not job_id:
+        if not job_id or not request_id:
             return
         folder = self.store.root/'tasks'/task['id']
-        status = runner_status(folder/'run/status.json')
+        job_folder = self.platform.job_folder(request_id)/job_id
+        status, status_error = None, None
         try:
-            job_status = read_json(self.platform.job_folder(request_id)/job_id/'status.json', {})
+            status = runner_status(folder/'run/status.json')
+        except RunnerStatusError as error:
+            status_error = error
+        job_error = None
+        try:
+            job_status = read_json(job_folder/'status.json', {})
             if not isinstance(job_status, dict):
                 raise ValueError('Invalid compute job status')
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
             # An unreadable receipt is not evidence that execution has ended.
-            if confirmed or recovering_job or internal.get('stop_requested_at'):
-                raise
+            job_error = error
             job_status = {}
         resource = self.platform.resources.get(request_id, {})
-        if job_status.get('state') in ['finished', 'failed'] or resource.get('status') == 'closed':
+        evidence = allocation_closure(resource, request_id)
+        reported_closed = resource.get('status') == 'closed'
+        job_finished = job_status.get('state') in ['finished', 'failed'] and job_status.get('uid', os.getuid()) == os.getuid()
+        identity = self.execution_identity(task, request_id, job_id) if evidence or job_finished else None
+        job_finished = job_finished and bool(identity)
+        closed = evidence and identity and not confirmed
+        if job_error and not closed and (confirmed or recovering_job or internal.get('stop_requested_at')):
+            raise job_error
+        if closed or job_finished or (confirmed and evidence):
             # The runner may have finished after the first status snapshot.
-            # Read again after observing exit before freezing a terminal task.
-            status = runner_status(folder/'run/status.json')
-        if status:
-            public.update(state=status['state'], stage=status.get('stage', 0), step_records=status.get('steps', []), progress=None)
-            if status['state'] == 'completed':
-                public.pop('failureReason', None)
-            if status.get('error'):
-                public['failureReason'] = redact(status['error'])[:1200]
-            if status.get('gpu_verified'):
-                public['checks'][-1] = 'GPU 设备已核验'
-            if status['state'] in ['starting', 'running'] and time.time()-status.get('updated_at', 0)>180:
-                if job_status.get('state') in ['finished', 'failed']:
+            # Read again after observing exit before recording the outcome.
+            try:
+                status = runner_status(folder/'run/status.json')
+                status_error = None
+            except RunnerStatusError as error:
+                status, status_error = None, error
+        if closed:
+            protected_terminal = public['state'] in ['failed', 'stopped']
+            if not protected_terminal or (status and status['state'] in ['completed', 'failed']):
+                self.record_closed_runner(task, status, folder)
+            if public['state'] not in ['completed', 'failed', 'stopped']:
+                public.update(state='interrupted', phase='GPU 已回收，原任务已中断',
+                              failureReason=f'已确认原 GPU 实例回收。续训请核对原任务日志和已有检查点，任务产物目录为 {folder/"outputs"}。')
+                for step in public.get('step_records', []):
+                    if step.get('state') == 'running':
+                        step['state'] = 'interrupted'
+                try:
+                    if entry_log := tail(job_folder/'output.log'):
+                        public['entry_log'] = entry_log
+                except OSError:
+                    pass
+                if (not internal.get('execution_closure')
+                        and previous['public']['state'] not in TERMINAL - {'blocked'}):
+                    public['events'].append('已按原计算投放记录确认实例回收，保留原任务日志和检查点')
+                    internal['execution_closure'] = {
+                        'identity': identity, 'evidence': evidence, 'at': resource.get('terminal_at') or now()}
+            internal['dispatch'] = 'submitted'
+        elif status_error:
+            raise status_error
+        elif status:
+            self.record_runner(task, status, folder)
+            if status['state'] in ['starting', 'running'] and (
+                    time.time()-status.get('updated_at', 0)>180 or reported_closed):
+                if job_finished:
                     public.update(state='interrupted', phase='任务中断，已有产物和日志保留', failureReason='执行进程已退出，未自动重跑；已有产物和日志保留')
                 else:
-                    public.update(state='execution_unknown', failureReason='执行心跳已中断，正在核查原任务；不会重新申请或重复运行')
-            end = status.get('finished_at', time.time())
-            public['elapsed'] = str(max(0, int((end-status['started_at'])/60)))+' 分钟'
-            for index, step in enumerate(public['step_records']):
-                step['log'] = tail(folder/'run'/f'step-{index}.log')
-            if status['state'] in ['completed', 'failed'] and not internal.get('finished_recorded'):
-                public['events'].append('全部步骤成功完成' if status['state'] == 'completed' else '当前步骤失败，后续步骤停止；已有产物保留')
-                internal['finished_recorded'] = True
-        elif job_status.get('state') in ['finished', 'failed']:
-            public.update(state='failed', failureReason='执行入口退出，尚未开始步骤。请查看任务日志。', entry_log=tail(self.platform.job_folder(request_id)/job_id/'output.log'))
-        elif public['state'] not in TERMINAL and time.time()-internal.get('dispatched_at', job_status.get('at', 0)) > 180:
-            public.update(state='execution_unknown', failureReason='已投放计算，等待执行端回执核查')
-        if resource.get('status') == 'closed' and public['state'] not in TERMINAL:
-            public.update(state='interrupted', failureReason='GPU 已回收，任务中断；保留已有检查点，不自动重新申请或重跑')
+                    public['state'] = 'execution_unknown'
+            elif public['state'] in ['starting', 'running'] and previous['public']['state'] == 'execution_unknown' and not status.get('error'):
+                public.pop('failureReason', None)
+        elif job_finished:
+            public.update(state='failed', failureReason='执行入口退出，尚未开始步骤。请查看任务日志。', entry_log=tail(job_folder/'output.log'))
+        elif public['state'] not in TERMINAL and (
+                time.time()-internal.get('dispatched_at', job_status.get('at', 0)) > 180 or reported_closed):
+            public['state'] = 'execution_unknown'
+        if public['state'] == 'execution_unknown':
+            missing = ('缺少匹配原任务版本的投放回执' if evidence and not identity
+                       else '缺少原作业终态或平台回收回执')
+            public['failureReason'] = missing+'。'+execution_check(request_id, job_id)
         public['request_uuid'], public['job_uuid'] = request_id, job_id
         public['execution'] = {'instance_id': request_id, 'job_id': job_id,
                                'workspace': str(folder/'code'),
@@ -296,8 +426,7 @@ class Service:
         public.pop('result_refresh_error', None)
         if (public['state'] in ['completed', 'failed', 'interrupted', 'stopped'] and (
                 (status or {}).get('state') in ['completed', 'failed']
-                or job_status.get('state') in ['finished', 'failed']
-                or resource.get('status') == 'closed' or internal.get('stop_confirmed'))):
+                or job_finished or closed or internal.get('stop_confirmed'))):
             # Persist the check so old tentative terminal snapshots get one
             # reconciliation, while verified history stays idle after restart.
             internal['terminal_reconciled'] = True
@@ -359,9 +488,10 @@ class Service:
                  proof.get('stop_at')==internal['stop_requested_at'] and proof.get('uid')==os.getuid() and
                  proof.get('request')==request and (proof.get('job')==job or
                  proof.get('job') is None and proof.get('mode')=='supervisor' and original_argv == supervisor))
-        allocation_closed = (request and original_request == request and
-                             self.platform.resources.get(request,{}).get('status')=='closed')
-        if (valid and proof.get('state')=='stopped') or allocation_closed:
+        resource = self.platform.resources.get(request, {})
+        closed = (original_request == request and allocation_closure(resource, request)
+                  and (not job or self.execution_identity(task, request, job)))
+        if (valid and proof.get('state')=='stopped') or closed:
             if job:
                 # Matching stop proof is written after the process exits. A
                 # natural completion since tick's first refresh takes priority.
@@ -544,8 +674,10 @@ class Service:
                             and public['state'] not in ['completed', 'cancelled'])
             legacy_terminal = (internal.get('job_uuid') and not internal.get('terminal_reconciled')
                                and public['state'] in ['failed', 'interrupted', 'stopped'])
+            awaiting_closed_result = internal.get('execution_closure') and public['state'] == 'interrupted'
             if (public['state'] not in TERMINAL or public['state'] == 'blocked'
-                    or internal.get('dispatch') in ['submitting', 'unknown'] or pending_stop or legacy_terminal):
+                    or internal.get('dispatch') in ['submitting', 'unknown'] or pending_stop
+                    or legacy_terminal or awaiting_closed_result):
                 self.refresh_task(task)
         # Synchronize authorization and order before any platform operation.
         self.sync()
