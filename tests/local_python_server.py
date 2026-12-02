@@ -3,11 +3,11 @@ from http.server import HTTPServer
 import os
 from pathlib import Path
 import tempfile
-from gpuqueue.core import HOME,Store,canonical,now
+from gpuqueue.core import Store,canonical,now
 from gpuqueue.control import Control
 from gpuqueue.web import Handler
 
-temp = tempfile.TemporaryDirectory(dir=HOME/'scratch')
+temp = tempfile.TemporaryDirectory(prefix='gpuq-browser-')
 store = Store(Path(temp.name)/'state')
 control = Control(store)
 def task_id(n): return 'GQ-'+str(n).zfill(16)

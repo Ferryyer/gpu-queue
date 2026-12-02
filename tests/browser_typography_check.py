@@ -1,9 +1,11 @@
 """CPU-only browser audit with isolated fixture data; never connects to a GPU service.
-Run after `node scripts/build.mjs`, with Playwright + Chromium installed.
+Requires Playwright and Chromium.
 """
 from pathlib import Path
 import json
+import os
 import subprocess
+import sys
 import time
 from urllib.request import urlopen
 from playwright.sync_api import sync_playwright, expect
@@ -11,7 +13,7 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS = ROOT / 'build' / 'typography'
 ARTIFACTS.mkdir(parents=True, exist_ok=True)
-BASE = 'http://127.0.0.1:8765'
+BASE = f"http://127.0.0.1:{os.environ.get('GPUQ_TEST_PORT', '8765')}"
 AUDIT = r'''() => {
  const rgb = c => (c.match(/[\d.]+/g)||[]).map(Number);
  const blend = (a,b) => a.slice(0,3).map((v,i)=>v*(a[3]??1)+b[i]*(1-(a[3]??1)));
@@ -31,7 +33,10 @@ AUDIT = r'''() => {
  }
  return {count,minContrast:Math.round(min*100)/100,failures,overflow:document.documentElement.scrollWidth>innerWidth};
 }'''
-server = subprocess.Popen(['node','tests/local_server.mjs'], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+server = subprocess.Popen(
+    [sys.executable, 'tests/local_python_server.py'], cwd=ROOT, env={**os.environ, 'PYTHONPATH': str(ROOT)},
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
 try:
  for _ in range(100):
   if server.poll() is not None: raise RuntimeError(server.stderr.read().decode())
