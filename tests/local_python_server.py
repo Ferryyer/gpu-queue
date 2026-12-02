@@ -1,5 +1,6 @@
 """Isolated browser QA, using the production HTTP handler and local control DB."""
 from http.server import HTTPServer
+import os
 from pathlib import Path
 import tempfile
 from gpuqueue.core import HOME,Store,canonical,now
@@ -24,11 +25,14 @@ class TestHandler(Handler):
         if self.path=='/test/stop-confirm':
             task=store.get(task_id(1));task['public']['state']='stopped';store.save(task);control.confirm_stop(task['id'],task['digest'])
             return self.reply({'ok':True})
+        if self.path=='/test/complete':
+            task=store.get(task_id(4));task['public']['state']='completed';store.save(task)
+            return self.reply({'ok':True})
         if self.path=='/test/fail':
             task=store.get(task_id(1));task['public'].update(state='failed',stage=1,failureReason='测试：第二步失败',step_records=[{'name':'训练','state':'completed','log':'training complete','outputs':[]},{'name':'评测','state':'failed','log':'evaluation failed','outputs':[]}]);store.save(task)
             return self.reply({'ok':True})
         return super().do_POST()
-server=HTTPServer(('127.0.0.1',8765),TestHandler)
+server=HTTPServer(('127.0.0.1',int(os.environ.get('GPUQ_TEST_PORT','8765'))),TestHandler)
 server.control=control
 server.assets=Path(__file__).resolve().parent.parent/'web'
 print('Local Python QA server ready',flush=True)

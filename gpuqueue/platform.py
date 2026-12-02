@@ -10,6 +10,7 @@ import subprocess
 import time
 import uuid
 from .core import HOME, atomic_json, read_json, now
+from .control import unresolved_exception
 from .feishu import FeishuAuthError, PlatformError, auth_error, command, verify_user
 from .runner import parse_smi_telemetry, validate_telemetry
 from .serverbox import FRESH_TTL_S, publish as publish_serverbox
@@ -529,6 +530,7 @@ class Markflow:
     def select(self, task, active):
         required = task['doc']['resources']
         if any(t['public']['state'] in ['execution_unknown', 'stopping', 'blocked']
+               or unresolved_exception(t['public']['state'], t['internal'])
                or t['internal'].get('dispatch') in ['submitting', 'unknown'] for t in active):
             return None, '原任务执行状态待核查，暂不增加并行'
         for resource in self.resources.values():

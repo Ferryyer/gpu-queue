@@ -69,11 +69,13 @@ gpuq submit --manifest &lt;任务文件绝对路径&gt; --source codex</pre>
 <button class="button primary" id="close-dialog-bottom">了解了</button>
 </dialog>
 <dialog id="stop-dialog" aria-labelledby="stop-title">
-<div class="dialog-heading"><h2 id="stop-title">停止这个任务？</h2></div>
+<div class="dialog-heading"><h2 id="stop-title"></h2></div>
 <p id="stop-task-name"></p>
-<p>排队中的任务会移出队列；运行中的任务会结束当前步骤和子进程，后续步骤不再执行。已写入的产物保留，尚未写入的结果可能丢失。</p>
-<p class="muted">停止任务不等于释放 GPU 或撤回已提交的资源申请。再次运行需要提交新版本并重新点击开始。</p>
-<div class="stop-actions"><button class="button secondary" id="cancel-stop">继续保留任务</button><button class="button danger" id="confirm-stop">确认停止</button></div>
+<p id="stop-context" class="muted"></p>
+<p id="stop-description"></p>
+<label id="stop-evidence-label" hidden>核查依据 <textarea id="stop-evidence" maxlength="500" rows="3"></textarea></label>
+<p id="stop-error" role="alert" hidden></p>
+<div class="stop-actions"><button class="button secondary" id="cancel-stop">取消</button><button class="button danger" id="confirm-stop"></button></div>
 </dialog>
 <script type="module" src="app.js"></script>
 </body></html>
