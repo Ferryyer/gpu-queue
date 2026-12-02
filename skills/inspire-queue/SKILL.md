@@ -21,6 +21,10 @@ Work with the Inspire Queue codebase (`gpuqueue/`, `web/`, `serverbox/`, `launch
 - `scripts/` — Build (`build.mjs`), artifact validator, and widget/launcher packagers
 - `tests/` — Isolated CPU unit tests (`test_*.py`), Node tests (`*.cjs`, `cloud.test.js`), and Playwright browser checks
 
+## Short Read-Only Tasks
+
+Use `gpuq short-task run` to prepare a reusable manifest with a custom command, pinned read-only inputs, expected output paths, actual GPU requirements, and a hard runtime limit. Follow the synthetic example in [Operations](../../docs/OPERATIONS.md) to validate and submit the manifest, then check `gpuq status <task_id>` for the owner's approval state. Keep the manifest for the next submission.
+
 ## Conversation Approval
 
 When a member asks to start specific task versions from a conversation, use `gpuq chat prepare` with their explicit task IDs. Show every returned task name, ID, version digest and GPU budget alongside `confirmation_text`. The member sends that exact text in their configured Feishu group. Run `gpuq chat confirm <batch_id>` to verify the member's message and return each receipt ID. Use `gpuq chat receipt <receipt_id>` for the authorization record and `gpuq status <task_id>` for execution progress. See `docs/OPERATIONS.md` for setup and the five-minute confirmation flow.

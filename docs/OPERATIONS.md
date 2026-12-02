@@ -63,6 +63,37 @@ gpuq doctor
 
 提交不申请 GPU。本人可在网页对固定版本点击“开始”，或使用下文的飞书对话确认。授权后由调度服务申请或复用资源。多步任务顺序执行，失败即停。已批准且尚未投放的任务可在网页拖动排序。设备 UUID 互不重叠，并持续满足负载、显存和资源类型要求时，最多并行两个 GPU 任务。预计小时用于申请规划，平台回收规则仍适用。
 
+### 通过 gpuq-submit 准备短时只读任务
+
+使用 `gpuq short-task run` 为自定义命令生成可复用的任务 JSON。填写固定的代码文件、只读输入、预期输出、实际卡数、预计时长和运行硬时限。保存生成的 JSON，下次可复制并只改动有变化的字段。同一版本重复提交返回原任务。如需更新尚未启动的草稿，可沿用 `gpuq submit --replaces`。
+
+在 `--` 后填写命令及参数，首项为可执行文件的绝对路径。`{code}` 指向固定的代码快照，`{input:1}`、`{input:2}` 按 `--input` 的顺序提供普通文件的独立只读副本，`{outputs}` 指向本任务输出目录。输入占位符须作为独立参数传入。使用可重复的 `--output` 声明输出目录内的相对文件路径。工作空间须能容纳当前步骤引用的输入副本。
+
+在仓库根目录准备合成样例。使用支持 `schema_version=3` 的 CLI 和调度服务。候选仓库中可用 `python3 -m gpuqueue.cli` 替换下方的 `gpuq` 进行本地校验。
+
+```sh
+umask 077
+example_dir=$(mktemp -d "$HOME/short-task-example.XXXXXX")
+cp examples/short_task.py "$example_dir/"
+printf 'synthetic input\n' > "$example_dir/input.txt"
+
+gpuq short-task run --project "$example_dir" --code-file short_task.py \
+  --input input.txt --output result.json --gpus 1 --estimated-minutes 10 --limit-minutes 15 \
+  -- /usr/bin/python3 '{code}/short_task.py' --input '{input:1}' --output '{outputs}/result.json' \
+  > "$example_dir/short.json"
+gpuq validate --manifest "$example_dir/short.json"
+gpuq submit --manifest "$example_dir/short.json" --source Codex
+```
+
+校验回执列出资源、输入指纹、硬时限和实际输出目录。将提交回执中的任务编号传给 `gpuq status`，即可查看 `state` 和 `approved_at`。本人确认后才会派发。资源不足时，状态中的 `phase` 和 `gpu.reason` 显示等待原因。硬时限从 GPU 监督程序启动起算，包含准备和输入复制时间，到期后清理任务进程并保留已有文件与日志。GPU 归还按现有回执流程核验。带整任务硬时限的清单仅运行 GPU 步骤。
+
+已有 Python 入口的工作流也可选用下列命令。它们接收可重复的 `--input` 和一个 `--output` 路径，评测命令额外通过 `--weight` 接收本步骤的独立权重副本。用 `--gpus` 填写实际卡数，用 `--python` 指定现有 GPU 环境解释器。
+
+| 模板 | 默认预计时长 | 默认硬时限 | 结果 |
+| --- | --- | --- | --- |
+| `gpuq short-task verify` | 10 分钟 | 15 分钟 | `validation.json` |
+| `gpuq short-task evaluate` | 45 分钟 | 50 分钟 | `weight-01.json`、`weight-02.json` 等 |
+
 ### 在飞书对话一次确认多个任务
 
 首次启用时，由成员为队列配置专用飞书私有群。在私有的 `~/.config/gpuq/connection.json` 中保留已核对的 `feishu_open_id`，并设置 `approval_chat_id` 为该群的 `oc_…` ID。用现有的 `gpuq auth` 更新“众解深算”Profile 的本人授权。其中新增的 `im:message.group_msg:get_as_user` 用于读取确认消息。该入口只接受队列所需的授权范围，包含代本人发送消息等额外权限的登录会被拒绝。网页继续可用。

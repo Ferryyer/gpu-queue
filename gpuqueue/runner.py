@@ -6,7 +6,9 @@ import math
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import selectors
+import shutil
 import signal
 import socket
 import subprocess
@@ -143,6 +145,34 @@ def expand(value, folder, doc):
     return value
 
 
+def input_index(argument):
+    if not argument.startswith('{input:'):
+        return None
+    match = re.fullmatch(r'\{input:([1-9][0-9]*)\}', argument)
+    if not match:
+        raise ValueError('只读输入使用独立的 {input:N} 参数，N 从 1 开始')
+    return int(match[1]) - 1
+
+
+def verify_input(item):
+    path = Path(item['path'])
+    stat = path.stat()
+    if stat.st_size != item['size'] or stat.st_mtime_ns != item['mtime_ns'] or ('sha256' in item and sha(path) != item['sha256']):
+        raise ValueError('Input or runtime changed: '+item['path'])
+
+
+def stage_input(item, directory):
+    source = Path(item['path'])
+    directory.mkdir(parents=True, mode=0o700)
+    target = directory / source.name
+    shutil.copyfile(source, target)
+    verify_input(item)
+    if target.stat().st_size != item['size'] or ('sha256' in item and sha(target) != item['sha256']):
+        raise ValueError('Input changed while preparing its read-only copy: '+item['path'])
+    target.chmod(0o400)
+    return str(target)
+
+
 def append_log(log, chunk):
     if log.exists() and log.stat().st_size + len(chunk) > 10 * 1024 * 1024:
         os.replace(log, log.with_suffix('.previous.log'))
@@ -234,6 +264,7 @@ def execute(folder, *, cpu=False):
     plan = json.loads((folder/'manifest.json').read_text())
     approval = json.loads((run/'approval.json').read_text())
     doc = plan['doc']
+    staged = run/'step-inputs'
     status = {'state': 'starting', 'stage': 0, 'steps': [], 'started_at': time.time(), 'updated_at': time.time()}
     write(state_file, status)
     try:
@@ -244,6 +275,11 @@ def execute(folder, *, cpu=False):
             raise ValueError('Task manifest changed after submission')
         if sha(Path(__file__)) != doc['runner_sha256']:
             raise ValueError('Pipeline runner changed after submission')
+        deadline = None
+        if 'runtime_limit_seconds' in doc:
+            deadline = float(os.environ.get('GPUQ_RUNTIME_DEADLINE', 'nan'))
+            if not math.isfinite(deadline):
+                raise RuntimeError('运行硬时限需要支持该清单的 GPU 监督程序')
         for relative, digest in doc['files'].items():
             if sha(folder/'code'/relative) != digest:
                 raise ValueError('Code snapshot changed after approval')
@@ -252,10 +288,8 @@ def execute(folder, *, cpu=False):
         start, end = (boundary, len(steps)) if cpu else (0, boundary)
         runtimes = {str(Path(step['argv'][0])) for step in steps[start:end]}
         for item in doc['inputs'] + [item for item in doc['runtimes'] if item['path'] in runtimes]:
-            path = Path(item['path'])
-            stat = path.stat()
-            if stat.st_size != item['size'] or stat.st_mtime_ns != item['mtime_ns'] or ('sha256' in item and sha(path) != item['sha256']):
-                raise ValueError('Input or runtime changed: '+item['path'])
+            verify_input(item)
+        inputs_by_path = {item['path']: item for item in doc['inputs']}
         device_ids = approval.get('gpu_uuids', [])
         sampler = TelemetrySampler()
         if cpu:
@@ -289,16 +323,31 @@ def execute(folder, *, cpu=False):
             status['steps'].append(record)
             write(state_file, status)
             env = dict(os.environ)
+            env.pop('GPUQ_RUNTIME_DEADLINE', None)
             for key, value in step['env'].items():
                 env[key] = expand(value, folder, doc)
             env.update(CUDA_VISIBLE_DEVICES='' if cpu else ','.join(device_ids), GPUQ_OUTPUT_DIR=str(folder/'outputs'), GPUQ_TASK_ID=folder.name, PYTHONDONTWRITEBYTECODE='1')
             if cpu:
                 env['NVIDIA_VISIBLE_DEVICES'] = 'void'
             argv = [expand(a, folder, doc) for a in step['argv']]
+            copies = {}
+            if 'runtime_limit_seconds' in doc:
+                for position, argument in enumerate(step['argv'][1:], 1):
+                    source_index = input_index(argument)
+                    if source_index is not None:
+                        if source_index not in copies:
+                            copies[source_index] = stage_input(doc['inputs'][source_index], staged/str(source_index + 1))
+                        argv[position] = copies[source_index]
+            weight = step.get('weight_input')
+            if weight:
+                argv[step['argv'].index('{weight}')] = stage_input(inputs_by_path[weight], staged/'weight-input')
             cwd = Path(expand(step['cwd'], folder, doc)).resolve()
             if not cwd.is_relative_to(Path.home().resolve()) or not cwd.is_dir():
                 raise ValueError('Working directory escaped HOME')
             log = run / f'step-{index}.log'
+            if deadline is not None and time.monotonic() >= deadline:
+                # The supervisor writes the outcome after verifying process cleanup.
+                return 124
             smoke_timeout = step.get('smoke_timeout_seconds')
             if smoke_timeout is not None:
                 if cpu:
@@ -319,6 +368,8 @@ def execute(folder, *, cpu=False):
             else:
                 code = run_step(argv, cwd, env, log, sampler, status, record, state_file)
             sampler.collect(status)
+            if copies or weight:
+                shutil.rmtree(staged)
             record.update(exit_code=code, finished_at=time.time())
             if code != 0:
                 record['state'] = 'failed'

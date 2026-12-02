@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -181,6 +182,30 @@ def result(folder, plan, marker, state, **extra):
     write(folder/'run/stop-result.json',value)
     return value
 
+def record_deadline(folder, doc, started_at, *, verified):
+    state_file = folder/'run/status.json'
+    status = read(state_file) or {'stage': 0, 'steps': [], 'started_at': started_at}
+    stamp = time.time()
+    message = f'达到运行硬时限（{doc["runtime_limit_seconds"]} 秒）'
+    if verified:
+        if status['steps'] and status['steps'][-1]['state'] == 'running':
+            step = status['steps'][-1]
+            step.update(state='failed', finished_at=stamp)
+            root = folder/'outputs'
+            for output in doc['steps'][status['stage']]['outputs']:
+                try:
+                    path = (root / output.removeprefix('{outputs}/')).resolve()
+                    if path.is_relative_to(root) and path.is_file():
+                        step['outputs'].append({'path': str(path), 'name': path.name, 'size': path.stat().st_size})
+                except (OSError, RuntimeError):
+                    continue
+        status.update(state='failed', finished_at=stamp, error=message+'；已有产物保留')
+    else:
+        status.update(state='execution_unknown', error=message+'；进程退出待核查')
+    status.update(timed_out=True, updated_at=stamp)
+    write(state_file, status)
+
+
 def supervise(folder, *, cpu=False):
     folder, plan = context(folder)
     run = folder/'run'
@@ -210,6 +235,12 @@ def supervise(folder, *, cpu=False):
     if cpu:
         argv.append('cpu')
     env = dict(os.environ,GPUQ_TASK_ID=folder.name,GPUQ_OUTPUT_DIR=str(folder/'outputs'))
+    doc = plan['doc']
+    limit = doc.get('runtime_limit_seconds') if not cpu else None
+    started_at = time.time()
+    deadline = time.monotonic()+limit if limit is not None else None
+    if deadline is not None:
+        env['GPUQ_RUNTIME_DEADLINE'] = str(deadline)
     process = subprocess.Popen(argv,env=env,start_new_session=True)
     owned = {}
     root = identity(process.pid)
@@ -220,20 +251,36 @@ def supervise(folder, *, cpu=False):
     while True:
         owned.update(descendants(owned))
         marker = requested(folder,plan)
-        if marker or interrupted[0]:
-            processes = terminate(folder,owned)
-            process.wait(timeout=5)
+        code = process.poll()
+        remaining = .5 if deadline is None else min(.5, deadline - time.monotonic())
+        expired = deadline is not None and (code == 124 or (code is None and remaining <= 0))
+        if marker or interrupted[0] or expired:
+            try:
+                processes = terminate(folder,owned)
+                process.wait(timeout=5)
+            except Exception:
+                if expired:
+                    record_deadline(folder, doc, started_at, verified=False)
+                raise
+            if limit is not None:
+                shutil.rmtree(run/'step-inputs', ignore_errors=True)
+            marker = marker or requested(folder,plan)
             if marker:
                 result(folder,plan,marker,'stopped',mode=mode,processes=processes)
-            return finish(0 if marker else 143)
-        code = process.poll()
+                return finish(0)
+            if expired:
+                record_deadline(folder, doc, started_at, verified=True)
+                return finish(124)
+            return finish(143)
         if code is not None:
             # Task commands are foreground-only; clean up any task-owned children.
             leftovers = {pid:v for pid,v in owned.items() if matches(v)}
             leftovers.update(marked(folder))
             if leftovers: terminate(folder,leftovers)
+            if limit is not None:
+                shutil.rmtree(run/'step-inputs', ignore_errors=True)
             return finish(code)
-        time.sleep(.5)
+        time.sleep(remaining)
 
 def stop_legacy(folder, request_id, job_id, jobs_root=None):
     folder, plan = context(folder)

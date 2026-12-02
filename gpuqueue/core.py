@@ -95,11 +95,13 @@ def validate_step_paths(argv, cwd, project, files, source_paths, index):
                 raise ValueError('运行代码请引用 {code}/文件，避免执行 Agent 后续修改的源文件')
 
 def normalize(manifest, source='Codex'):
-    if not isinstance(manifest, dict) or manifest.get('schema_version', 1) not in (1, 2):
-        raise ValueError('需要 schema_version=1 或 2 的 JSON 任务文件')
+    from .runner import input_index
+
+    if not isinstance(manifest, dict) or manifest.get('schema_version', 1) not in (1, 2, 3):
+        raise ValueError('需要 schema_version=1、2 或 3 的 JSON 任务文件')
     version = int(manifest.get('schema_version', 1))
     has_smoke = 'smoke' in manifest
-    if has_smoke and version != 2:
+    if has_smoke and version < 2:
         # Older clients ignore unrecognized fields in version 1 manifests.
         raise ValueError('包含 smoke 的任务文件必须使用 schema_version=2')
 
@@ -111,6 +113,11 @@ def normalize(manifest, source='Codex'):
     title = string(manifest.get('title', ''), 'title').strip()
     description = string(manifest.get('description', ''), 'description')
     submission_key = string(manifest.get('submission_key', ''), 'submission_key')
+    runtime_limit = manifest.get('runtime_limit_seconds')
+    if version == 3 and (type(runtime_limit) is not int or not 1 <= runtime_limit < 18*3600):
+        raise ValueError('runtime_limit_seconds 必须是正整数且短于 18 小时')
+    if version < 3 and 'runtime_limit_seconds' in manifest:
+        raise ValueError('运行硬时限需要 schema_version=3')
     if not title or len(title) > 160:
         raise ValueError('title 必填，最长 160 字符')
     if not isinstance(manifest.get('project'), str) or not Path(manifest['project']).is_absolute():
@@ -160,6 +167,7 @@ def normalize(manifest, source='Codex'):
     if not files:
         raise ValueError('没有可固定的代码文件')
     inputs = [fingerprint(private_path(p)) for p in manifest.get('inputs', [])]
+    input_files = {item['path'] for item in inputs if not item['directory'] and Path(item['path']).is_file()}
     steps = manifest.get('steps')
     if not isinstance(steps, list) or not 1 <= len(steps) <= 50:
         raise ValueError('steps 需要 1–50 个有序步骤')
@@ -216,10 +224,26 @@ def normalize(manifest, source='Codex'):
             if env.keys() & {'RANK', 'LOCAL_RANK', 'WORLD_SIZE', 'LOCAL_WORLD_SIZE', 'GPUQ_SMOKE_DIR'}:
                 raise ValueError('冒烟步骤的 rank 与 rendezvous 目录由执行器指定')
             step['smoke_timeout_seconds'] = timeout
+        for argument in argv[1:]:
+            position = input_index(argument)
+            if position is not None and (version < 3 or position >= len(inputs)
+                                         or inputs[position]['path'] not in input_files):
+                raise ValueError('{input:N} 需要 schema_version=3 和已固定的普通输入文件')
+        if 'weight_input' in raw:
+            if version < 3:
+                raise ValueError('weight_input 需要 schema_version=3')
+            weight = str(private_path(string(raw['weight_input'], 'weight_input')))
+            if weight not in input_files or argv[1:].count('{weight}') != 1:
+                raise ValueError('weight_input 需要固定在 inputs 中的文件，以及一个独立的 {weight} 参数')
+            step['weight_input'] = weight
         normalized_steps.append(step)
+    if cpu_only and runtime_limit is not None:
+        raise ValueError('短任务硬时限适用于 GPU 阶段，清单不能包含 CPU 收尾步骤')
     if cpu_only and not any(step['outputs'] for step in normalized_steps if step.get('executor') != 'cpu'):
         raise ValueError('CPU 收尾需要声明 GPU 阶段交接的 outputs')
     document = {'schema_version': version, 'title': title, 'description': description, 'project': str(project), 'resources': resources, 'steps': normalized_steps, 'files': files, 'inputs': inputs, 'runtimes': list(runtimes.values()), 'submission_key': submission_key, 'runner_sha256': sha(Path(__file__).with_name('runner.py'))}
+    if runtime_limit is not None:
+        document['runtime_limit_seconds'] = runtime_limit
     digest = document_digest(document)
     return document, digest
 
