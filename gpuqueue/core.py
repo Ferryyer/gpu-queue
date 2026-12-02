@@ -95,8 +95,13 @@ def validate_step_paths(argv, cwd, project, files, source_paths, index):
                 raise ValueError('运行代码请引用 {code}/文件，避免执行 Agent 后续修改的源文件')
 
 def normalize(manifest, source='Codex'):
-    if not isinstance(manifest, dict) or manifest.get('schema_version', 1) != 1:
-        raise ValueError('需要 schema_version=1 的 JSON 任务文件')
+    if not isinstance(manifest, dict) or manifest.get('schema_version', 1) not in (1, 2):
+        raise ValueError('需要 schema_version=1 或 2 的 JSON 任务文件')
+    version = int(manifest.get('schema_version', 1))
+    has_smoke = 'smoke' in manifest
+    if has_smoke and version != 2:
+        # Older clients ignore unrecognized fields in version 1 manifests.
+        raise ValueError('包含 smoke 的任务文件必须使用 schema_version=2')
 
     def string(value, field):
         if not isinstance(value, str) or '\x00' in value:
@@ -158,14 +163,19 @@ def normalize(manifest, source='Codex'):
     steps = manifest.get('steps')
     if not isinstance(steps, list) or not 1 <= len(steps) <= 50:
         raise ValueError('steps 需要 1–50 个有序步骤')
+    if has_smoke:
+        steps = [manifest['smoke'], *steps]
     normalized_steps = []
     cpu_only = False
     runtimes = {}
     source_paths = {(project / name).resolve() for name in files}
     for index, raw in enumerate(steps):
+        is_smoke = has_smoke and index == 0
         if not isinstance(raw, dict):
             raise ValueError(f'步骤 {index + 1} 必须是对象')
-        name = string(raw.get('name', f'步骤 {index + 1}'), f'步骤 {index + 1} 的 name')
+        step_number = index if has_smoke else index + 1
+        default_name = 'GPU 冒烟' if is_smoke else f'步骤 {step_number}'
+        name = string(raw.get('name', default_name), f'步骤 {index + 1} 的 name')
         cwd = string(raw.get('cwd', '{code}'), f'步骤 {index + 1} 的 cwd')
         if not Path(cwd).is_absolute() and not any(
             cwd == '{' + key + '}' or cwd.startswith('{' + key + '}/')
@@ -190,17 +200,26 @@ def normalize(manifest, source='Codex'):
         if any(k in env for k in ['CUDA_VISIBLE_DEVICES', 'GPUQ_OUTPUT_DIR', 'GPUQ_TASK_ID']):
             raise ValueError('GPU 设备与任务目录由执行器指定')
         executor = raw.get('executor', 'gpu')
+        if is_smoke and executor != 'gpu':
+            raise ValueError('smoke.executor 必须为 gpu')
         if executor not in ('gpu', 'cpu') or (executor == 'gpu' and cpu_only) or (executor == 'cpu' and not index):
             raise ValueError('executor 只能为 gpu 或 cpu，且 CPU 步骤只能放在 GPU 步骤之后')
         validate_step_paths(argv, cwd, project, files, source_paths, index)
-        step = {'name': name or f'步骤 {index + 1}', 'argv': argv, 'cwd': cwd, 'outputs': outputs, 'env': env}
+        step = {'name': name or default_name, 'argv': argv, 'cwd': cwd, 'outputs': outputs, 'env': env}
         if executor == 'cpu':
             cpu_only = True
             step['executor'] = 'cpu'
+        if is_smoke:
+            timeout = raw.get('timeout_seconds', 60)
+            if type(timeout) is not int or not 1 <= timeout <= 120:
+                raise ValueError('smoke.timeout_seconds 必须是 1–120 秒的整数')
+            if env.keys() & {'RANK', 'LOCAL_RANK', 'WORLD_SIZE', 'LOCAL_WORLD_SIZE', 'GPUQ_SMOKE_DIR'}:
+                raise ValueError('冒烟步骤的 rank 与 rendezvous 目录由执行器指定')
+            step['smoke_timeout_seconds'] = timeout
         normalized_steps.append(step)
     if cpu_only and not any(step['outputs'] for step in normalized_steps if step.get('executor') != 'cpu'):
         raise ValueError('CPU 收尾需要声明 GPU 阶段交接的 outputs')
-    document = {'schema_version': 1, 'title': title, 'description': description, 'project': str(project), 'resources': resources, 'steps': normalized_steps, 'files': files, 'inputs': inputs, 'runtimes': list(runtimes.values()), 'submission_key': submission_key, 'runner_sha256': sha(Path(__file__).with_name('runner.py'))}
+    document = {'schema_version': version, 'title': title, 'description': description, 'project': str(project), 'resources': resources, 'steps': normalized_steps, 'files': files, 'inputs': inputs, 'runtimes': list(runtimes.values()), 'submission_key': submission_key, 'runner_sha256': sha(Path(__file__).with_name('runner.py'))}
     digest = document_digest(document)
     return document, digest
 

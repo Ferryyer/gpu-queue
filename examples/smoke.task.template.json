@@ -1,0 +1,18 @@
+{
+  "schema_version": 2,
+  "title": "CUDA workload with smoke check",
+  "project": "<ABSOLUTE_PROJECT_PATH_UNDER_PERSONAL_HOME>",
+  "code_files": ["examples/gpu_smoke.py", "your_workload.py"],
+  "resources": {"gpus": 2, "type": "H卡离线", "estimated_hours": 1},
+  "smoke": {
+    "name": "CUDA, cache, NCCL smoke",
+    "argv": ["<EXISTING_ABSOLUTE_CUDA_PYTHON>", "{code}/examples/gpu_smoke.py"],
+    "timeout_seconds": 60
+  },
+  "steps": [
+    {
+      "name": "Workload",
+      "argv": ["<EXISTING_ABSOLUTE_CUDA_PYTHON>", "{code}/your_workload.py"]
+    }
+  ]
+}

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import selectors
+import signal
 import socket
 import subprocess
 import sys
@@ -141,6 +142,87 @@ def expand(value, folder, doc):
         value = value.replace('{'+key+'}', str(replacement))
     return value
 
+
+def append_log(log, chunk):
+    if log.exists() and log.stat().st_size + len(chunk) > 10 * 1024 * 1024:
+        os.replace(log, log.with_suffix('.previous.log'))
+    with log.open('ab') as stream:
+        stream.write(chunk)
+
+
+def drain_rank_logs(selector, log, tails, timeout):
+    for key, _ in selector.select(timeout):
+        chunk = os.read(key.fd, 65536)
+        if not chunk:
+            selector.unregister(key.fileobj)
+            continue
+        rank = key.data
+        tails[rank] = (tails.get(rank, b'') + chunk)[-4096:]
+        append_log(log, f'\n[rank {rank}]\n'.encode() + chunk)
+
+
+def run_smoke(argv, cwd, env, gpu_count, timeout_seconds, log, heartbeat):
+    deadline = time.monotonic() + timeout_seconds
+    workers, tails, exited = {}, {}, set()
+    failed_rank = None
+    with tempfile.TemporaryDirectory(prefix='gpuq-smoke-') as scratch, selectors.DefaultSelector() as selector:
+        scratch = str(Path(scratch).resolve())
+        try:
+            for rank in range(gpu_count):
+                if time.monotonic() >= deadline:
+                    break
+                rank_env = dict(env, RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(gpu_count),
+                                LOCAL_WORLD_SIZE=str(gpu_count), GPUQ_SMOKE_DIR=scratch,
+                                PYTHONUNBUFFERED='1')
+                try:
+                    process = subprocess.Popen(argv, cwd=cwd, env=rank_env, stdin=subprocess.DEVNULL,
+                                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                except OSError as error:
+                    raise RuntimeError(f'Unable to start smoke rank {rank}: {error}') from error
+                workers[rank] = process
+                selector.register(process.stdout, selectors.EVENT_READ, rank)
+
+            while len(exited) < gpu_count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    pending = ', '.join(str(rank) for rank in range(gpu_count) if rank not in exited)
+                    raise RuntimeError(f'GPU smoke timed out after {timeout_seconds}s (pending ranks: {pending})')
+                drain_rank_logs(selector, log, tails, min(remaining, .1))
+                for rank, process in workers.items():
+                    if rank in exited:
+                        continue
+                    # Keep the leader unreaped until its process group is cleaned up.
+                    # Its PID cannot be reused as an unrelated group ID in the meantime.
+                    result = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    if result is None:
+                        continue
+                    if result.si_code != os.CLD_EXITED or result.si_status != 0:
+                        failed_rank = rank
+                        cause = 'exit code' if result.si_code == os.CLD_EXITED else 'signal'
+                        raise RuntimeError(f'GPU smoke rank {rank} failed ({cause} {result.si_status})')
+                    exited.add(rank)
+                heartbeat()
+        finally:
+            for process in workers.values():
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            cleanup_deadline = time.monotonic() + 2
+            try:
+                while selector.get_map() and time.monotonic() < cleanup_deadline:
+                    drain_rank_logs(selector, log, tails, max(0, cleanup_deadline - time.monotonic()))
+                if failed_rank in tails:
+                    append_log(log, f'\n[first failed rank {failed_rank}]\n'.encode() + tails[failed_rank])
+            finally:
+                for rank, process in workers.items():
+                    process.stdout.close()
+                    try:
+                        process.wait(timeout=max(0, cleanup_deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        append_log(log, f'\n[rank {rank} did not exit after SIGKILL]\n'.encode())
+
+
 def execute(folder, *, cpu=False):
     folder = Path(folder).resolve()
     run = folder / 'run'
@@ -191,7 +273,8 @@ def execute(folder, *, cpu=False):
             gpu = subprocess.run(['nvidia-smi', '--query-gpu=uuid', '--format=csv,noheader'], capture_output=True, text=True, timeout=30)
             if gpu.returncode or not gpu.stdout.strip():
                 raise RuntimeError('GPU verification failed; refusing CPU fallback')
-            if len(set(device_ids)) != doc['resources']['gpus'] or not set(device_ids).issubset(set(gpu.stdout.split())):
+            if (len(device_ids) != doc['resources']['gpus'] or len(set(device_ids)) != len(device_ids)
+                    or not set(device_ids).issubset(set(gpu.stdout.split()))):
                 raise RuntimeError('Assigned GPU identity is unavailable')
             status['gpu_verified'] = True
             sampler.tick(status)
@@ -216,45 +299,25 @@ def execute(folder, *, cpu=False):
             if not cwd.is_relative_to(Path.home().resolve()) or not cwd.is_dir():
                 raise ValueError('Working directory escaped HOME')
             log = run / f'step-{index}.log'
-            process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            record['pid'] = process.pid
-            write(state_file, status)
-            heartbeat_at = time.monotonic()
-            selector = selectors.DefaultSelector()
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while selector.get_map():
-                # Output must not trigger a status fsync or delay the next heartbeat.
-                timeout = max(0, min(heartbeat_at+10, sampler.next_at) - time.monotonic())
-                for key, _ in selector.select(timeout=timeout):
-                    chunk = os.read(key.fileobj.fileno(), 65536)
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        continue
-                    if log.exists() and log.stat().st_size+len(chunk)>10*1024*1024:
-                        os.replace(log, log.with_suffix('.previous.log'))
-                    with log.open('ab') as stream:
-                        stream.write(chunk)
-                sampler.tick(status)
-                heartbeat_now = time.monotonic()
-                if heartbeat_now - heartbeat_at >= 10:
-                    status['updated_at'] = time.time()
-                    write(state_file, status)
-                    heartbeat_at = heartbeat_now
-            selector.close()
-            process.stdout.close()
-            # EOF only closes the log stream; the child may still be computing.
-            while True:
-                timeout = max(0, min(heartbeat_at+10, sampler.next_at) - time.monotonic())
-                try:
-                    code = process.wait(timeout=timeout)
-                    break
-                except subprocess.TimeoutExpired:
+            smoke_timeout = step.get('smoke_timeout_seconds')
+            if smoke_timeout is not None:
+                if cpu:
+                    raise RuntimeError('GPU smoke requires the GPU executor')
+                heartbeat_at = time.monotonic()
+
+                def smoke_heartbeat():
+                    nonlocal heartbeat_at
                     sampler.tick(status)
-                    heartbeat_now = time.monotonic()
-                    if heartbeat_now - heartbeat_at >= 10:
+                    current = time.monotonic()
+                    if current - heartbeat_at >= 10:
                         status['updated_at'] = time.time()
                         write(state_file, status)
-                        heartbeat_at = heartbeat_now
+                        heartbeat_at = current
+
+                run_smoke(argv, cwd, env, len(device_ids), smoke_timeout, log, smoke_heartbeat)
+                code = 0
+            else:
+                code = run_step(argv, cwd, env, log, sampler, status, record, state_file)
             sampler.collect(status)
             record.update(exit_code=code, finished_at=time.time())
             if code != 0:
@@ -272,11 +335,12 @@ def execute(folder, *, cpu=False):
         return 0
     except BaseException as error:
         if status['steps'] and status['steps'][-1]['state'] == 'running':
-            status['steps'][-1]['state'] = 'failed'
+            status['steps'][-1].update(state='failed', finished_at=time.time())
         status.update(state='failed', error=str(error), finished_at=time.time(), updated_at=time.time())
         write(state_file, status)
         print(type(error).__name__+': '+str(error), file=sys.stderr)
         return 1
+
 
 def verify_outputs(folder, doc, step, *, handoff=False):
     for output in step['outputs']:
@@ -299,6 +363,44 @@ def verify_handoff_outputs(folder, doc, status):
 def handoff_outputs(folder, doc):
     return [output for step in doc['steps'] if step.get('executor') != 'cpu'
             for output in verify_outputs(folder, doc, step, handoff=True)]
+
+
+def run_step(argv, cwd, env, log, sampler, status, record, state_file):
+    process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    record['pid'] = process.pid
+    write(state_file, status)
+    heartbeat_at = time.monotonic()
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    while selector.get_map():
+        # Output must not trigger a status fsync or delay the next heartbeat.
+        timeout = max(0, min(heartbeat_at+10, sampler.next_at) - time.monotonic())
+        for key, _ in selector.select(timeout=timeout):
+            chunk = os.read(key.fileobj.fileno(), 65536)
+            if not chunk:
+                selector.unregister(key.fileobj)
+                continue
+            append_log(log, chunk)
+        sampler.tick(status)
+        heartbeat_now = time.monotonic()
+        if heartbeat_now - heartbeat_at >= 10:
+            status['updated_at'] = time.time()
+            write(state_file, status)
+            heartbeat_at = heartbeat_now
+    selector.close()
+    process.stdout.close()
+    # EOF only closes the log stream; the child may still be computing.
+    while True:
+        timeout = max(0, min(heartbeat_at+10, sampler.next_at) - time.monotonic())
+        try:
+            return process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            sampler.tick(status)
+            heartbeat_now = time.monotonic()
+            if heartbeat_now - heartbeat_at >= 10:
+                status['updated_at'] = time.time()
+                write(state_file, status)
+                heartbeat_at = heartbeat_now
 
 
 if __name__ == '__main__':
