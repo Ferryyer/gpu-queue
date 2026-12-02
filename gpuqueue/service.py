@@ -500,7 +500,7 @@ class Service:
         except (OSError, ValueError):
             job_status = {}
         at = terminal_time(job_status.get('at'), time.time()+5)
-        finished = (job_status.get('state') == 'finished' and job_status.get('uid') == os.getuid()
+        finished = (job_status.get('state') in ('finished', 'failed') and job_status.get('uid') == os.getuid()
                     and type(job_status.get('exit_code')) is int and at is not None
                     and at >= internal.get('dispatched_at', 0)-5)
         if internal.get('return_protocol'):
@@ -592,7 +592,11 @@ class Service:
 
     def process_stop(self, task):
         internal, public = task['internal'], task['public']
-        if not internal.get('stop_requested_at') or internal.get('stop_confirmed') or public['state'] in ['completed','cancelled']:
+        cpu = internal.get('cpu_handoff')
+        settled = internal.get('stop_confirmed') or public['state'] == 'completed'
+        needs_legacy_return = not cpu and internal.get('return_protocol') and not internal.get('gpu_return')
+        if (not internal.get('stop_requested_at') or public['state'] == 'cancelled'
+                or (settled and not needs_legacy_return)):
             return
         previous = deepcopy(task)
         folder = self.store.root/'tasks'/task['id']
@@ -607,7 +611,6 @@ class Service:
                 proof = {}
         except (OSError, ValueError, TypeError):
             proof = {}
-        cpu = internal.get('cpu_handoff')
         supervisor = ['/usr/bin/python3', '-I', str(folder/'run/stop-control.py'), 'supervise', str(folder)]
         valid = (bool(request and job) and original_request == request and
                  proof.get('task')==task['id'] and proof.get('digest')==task['digest'] and
@@ -615,16 +618,23 @@ class Service:
                  proof.get('request')==request and (proof.get('job')==job or
                  proof.get('job') is None and (cpu or proof.get('mode')=='supervisor' and original_argv == supervisor)) and
                  (proof.get('mode') == 'cpu') == bool(cpu))
+        stopped = valid and proof.get('state') == 'stopped'
+        legacy_stopped = stopped and proof.get('mode') == 'legacy'
+        if settled and not legacy_stopped:
+            return
         resource = self.platform.resources.get(request, {})
         allocation_closed = (not cpu and original_request == request and allocation_closure(resource, request)
                              and (not job or self.execution_identity(task, request, job)))
         stopped_before_cpu = (not cpu and has_cpu_tail(task) and
                               internal.get('gpu_return', {}).get('source') == 'executor')
-        if (valid and proof.get('state')=='stopped') or allocation_closed or stopped_before_cpu:
-            if not cpu and not internal.get('return_protocol') and not internal.get('gpu_return'):
+        if stopped or allocation_closed or stopped_before_cpu:
+            if not cpu and not internal.get('gpu_return') and (not internal.get('return_protocol') or legacy_stopped):
                 internal['gpu_return'] = {'at': terminal_time(proof.get('at'), time.time()+5) or time.time(),
                                           'source': 'platform_closed' if allocation_closed else 'stop'}
                 public['gpu_handoff'] = 'closed' if allocation_closed else 'returned'
+            if settled:
+                self.save_if_changed(task, previous)
+                return
             if stopped_before_cpu:
                 public['gpu_handoff'] = 'returned'
             if job:

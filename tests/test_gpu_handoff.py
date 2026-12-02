@@ -87,18 +87,18 @@ class HandoffTests(unittest.TestCase):
             cli.main(['status', *([task['id']] if task else [])])
         return json.loads(output.getvalue())
 
-    def executor_return(self, task):
+    def executor_return(self, task, *, exit_code=0, job_state='finished'):
         internal = self.saved(task)['internal']
         stamp = time.time()
         atomic_json(self.folder(task)/'run/gpu-return.json', {
             'task': task['id'], 'digest': task['digest'], 'request': REQUEST, 'at': stamp,
-            'approved_at': internal['approved_at'], 'gpu_uuids': DEVICES, 'exit_code': 0,
+            'approved_at': internal['approved_at'], 'gpu_uuids': DEVICES, 'exit_code': exit_code,
         })
-        self.platform_exit()
+        self.platform_exit(state=job_state, exit_code=exit_code)
 
-    def platform_exit(self):
+    def platform_exit(self, *, state='finished', exit_code=0):
         atomic_json(self.adapter.job_folder(REQUEST)/'job-a/status.json', {
-            'state': 'finished', 'at': time.time(), 'uid': os.getuid(), 'exit_code': 0,
+            'state': state, 'at': time.time(), 'uid': os.getuid(), 'exit_code': exit_code,
         })
 
     def gpu_phase(self, task):
@@ -160,6 +160,75 @@ class HandoffTests(unittest.TestCase):
         self.assertLess(receipt['at'], admitted['gpu']['admission']['sample_at'])
         self.assertEqual(self.status({'id': 'GQ-missing'}), [])
         self.adapter.lark.assert_not_called()
+
+    def test_failed_job_receipt_allows_reuse_after_fresh_sample(self):
+        first, second = self.task('First', cpu=True), self.task('Second')
+        self.service.tick()
+        stamp = time.time()
+        atomic_json(self.folder(first)/'run/status.json', {
+            'state': 'gpu_finished', 'stage': 1, 'steps': [],
+            'started_at': stamp, 'updated_at': stamp, 'finished_at': stamp,
+        })
+        self.executor_return(first)
+        self.platform_exit(state='failed', exit_code=1)
+        self.service.tick()
+        self.assertIsNone(self.saved(first)['internal'].get('gpu_return'))
+        self.assertIn('归还回执', self.saved(second)['public']['phase'])
+        self.adapter.submit_job.assert_called_once()
+
+        self.executor_return(first, exit_code=1, job_state='failed')
+        self.service.tick()
+        self.assertEqual(self.saved(first)['internal']['gpu_return']['exit_code'], 1)
+        self.assertIn('新 GPU 采样', self.saved(second)['public']['phase'])
+        self.adapter.submit_job.assert_called_once()
+        self.sample()
+        self.service.tick()
+        self.assertEqual(self.saved(first)['public']['state'], 'interrupted')
+        self.assertEqual(self.saved(second)['internal']['gpu_uuids'], DEVICES)
+        self.assertFalse((self.folder(first)/'run/cpu-handoff.json').exists())
+        self.assertEqual(self.service.cpu_processes, {})
+
+    def check_legacy_stop_allows_reuse(self, *, already_confirmed):
+        first, second = self.task('First'), self.task('Second')
+        self.service.tick()
+        self.service.control.stop(first['id'], first['digest'])
+        if already_confirmed:
+            self.service.control.confirm_stop(first['id'], first['digest'])
+            self.service = Service({}, self.store, self.adapter)
+        self.service.sync()
+        internal = self.saved(first)['internal']
+        self.assertTrue(internal['return_protocol'])
+        self.assertEqual(bool(internal.get('stop_confirmed')), already_confirmed)
+        path = self.folder(first)/'run/stop-result.json'
+        proof = {'state': 'stopped', 'mode': 'legacy', 'task': first['id'], 'digest': first['digest'],
+                 'stop_at': internal['stop_requested_at'], 'uid': os.getuid(), 'request': REQUEST,
+                 'job': internal['job_uuid'], 'at': time.time()}
+        atomic_json(path, {**proof, 'job': 'wrong-job'})
+        self.service.tick()
+        self.assertIsNone(self.saved(first)['internal'].get('gpu_return'))
+        self.adapter.submit_job.assert_called_once()
+
+        atomic_json(path, proof)
+        self.service.tick()
+        stopped = self.saved(first)
+        self.assertEqual(stopped['public']['state'], 'stopped')
+        self.assertEqual(stopped['public']['gpu_handoff'], 'returned')
+        self.assertTrue(stopped['internal']['stop_confirmed'])
+        self.assertEqual(stopped['internal']['gpu_return'], {'source': 'stop', 'at': proof['at']})
+        self.assertIn('新 GPU 采样', self.saved(second)['public']['phase'])
+        self.adapter.submit_job.assert_called_once()
+        self.assertFalse((self.folder(first)/'run/gpu-return.json').exists())
+        self.sample()
+        self.service = Service({}, self.store, self.adapter)
+        self.service.tick()
+        self.assertEqual(self.saved(second)['internal']['gpu_uuids'], DEVICES)
+        self.assertEqual(self.adapter.submit_job.call_count, 2)
+
+    def test_legacy_stop_fallback_records_return_without_supervisor_receipt(self):
+        self.check_legacy_stop_allows_reuse(already_confirmed=False)
+
+    def test_previously_confirmed_legacy_stop_recovers_missing_return(self):
+        self.check_legacy_stop_allows_reuse(already_confirmed=True)
 
     def test_cpu_pack_allows_next_approved_gpu_job_during_local_pack(self):
         first, second = self.task('First', cpu=True), self.task('Second', approve=False)
