@@ -20,6 +20,9 @@ def now():
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
+def document_digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
 def sha(path):
     digest = hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -188,7 +191,7 @@ def normalize(manifest, source='Codex'):
         validate_step_paths(argv, cwd, project, files, source_paths, index)
         normalized_steps.append({'name': name or f'步骤 {index + 1}', 'argv': argv, 'cwd': cwd, 'outputs': outputs, 'env': env})
     document = {'schema_version': 1, 'title': title, 'description': description, 'project': str(project), 'resources': resources, 'steps': normalized_steps, 'files': files, 'inputs': inputs, 'runtimes': list(runtimes.values()), 'submission_key': submission_key, 'runner_sha256': sha(Path(__file__).with_name('runner.py'))}
-    digest = hashlib.sha256(canonical(document).encode()).hexdigest()
+    digest = document_digest(document)
     return document, digest
 
 class Store:
@@ -278,7 +281,7 @@ class Store:
                 reuse_folder = True
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-        public = {'id': task_id, 'name': doc['title'], 'description': doc['description'], 'project': Path(doc['project']).name, 'agent': source, 'state': 'ready', 'stage': 0, 'progress': None, 'elapsed': '尚未运行', 'version': digest[:12], 'memory': doc['resources']['memory_gb'], 'resources': doc['resources'], 'steps': [s['name'] for s in doc['steps']], 'step_records': [], 'events': ['代码和配置已固定版本', 'CPU 准备检查通过，等待你在网页点击开始'], 'created_at': now(), 'checks': ['代码快照已校验', '输入路径已检查', '执行入口已检查', 'GPU 兼容性将在运行时验证']}
+        public = {'id': task_id, 'name': doc['title'], 'description': doc['description'], 'project': Path(doc['project']).name, 'agent': source, 'state': 'ready', 'stage': 0, 'progress': None, 'elapsed': '尚未运行', 'version': digest[:12], 'memory': doc['resources']['memory_gb'], 'resources': doc['resources'], 'steps': [s['name'] for s in doc['steps']], 'step_records': [], 'events': ['代码和配置已固定版本', 'CPU 准备检查通过，等待本人启动授权'], 'created_at': now(), 'checks': ['代码快照已校验', '输入路径已检查', '执行入口已检查', 'GPU 兼容性将在运行时验证']}
         task = {'id': task_id, 'digest': digest, 'doc': doc, 'public': public, 'internal': {'approved_at': None, 'position': 0, 'request_uuid': None, 'job_uuid': None, 'dispatch': None}}
         with self.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
@@ -293,7 +296,7 @@ class Store:
                     plan = read_json(folder / 'manifest.json')
                     run = folder / 'run'
                     valid = (isinstance(plan, dict) and plan.get('digest') == digest
-                             and hashlib.sha256(canonical(plan.get('doc')).encode()).hexdigest() == digest
+                             and document_digest(plan.get('doc')) == digest
                              and not run.is_symlink() and run.is_dir() and not any(run.iterdir()))
                 except (OSError, ValueError):
                     valid = False

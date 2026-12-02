@@ -234,13 +234,16 @@ class LocalControlTests(LocalControlFixture):
             db.execute('INSERT INTO controls VALUES (?,?,?,?)', (task_id, 'approved', None, 7))
         self.store.statements.clear()
         self.service.sync()
-        self.assertEqual(len([s for s in self.initialization_sql() if s.startswith('ALTER TABLE')]), 2)
+        self.assertEqual([s.split()[-2] for s in self.initialization_sql() if s.startswith('ALTER TABLE')],
+                         ['stop_at', 'stopped_at', 'approval_receipt_id', 'approval_digest'])
         self.assertEqual(self.store.get(task_id)['internal']['approved_at'], 'approved')
         self.assertEqual(self.store.get(task_id)['internal']['position'], 7)
         self.store.statements.clear()
         self.service.sync()
         self.assertEqual(self.initialization_sql(), [])
-        self.assertEqual(self.service.control.state()['tasks'][0]['digest'], digest)
+        task = self.service.control.state()['tasks'][0]
+        self.assertEqual(task['digest'], digest)
+        self.assertNotIn('approval_receipt_id', task)
 
     def test_initialization_failure_is_reported_and_retried(self):
         initialize = Control
