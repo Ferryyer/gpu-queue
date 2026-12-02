@@ -865,5 +865,14 @@ while True:time.sleep(.1)
                 self.service.process_stop(task)
                 self.assertEqual(self.platform.submit_job.call_count, 1)
                 self.assertEqual(task['public']['state'], expected)
+                if branch == 'allocation_closed':
+                    with self.store.connect() as db:
+                        action = db.execute(
+                            "SELECT action FROM queue_audit WHERE action LIKE 'worker_stop_confirmed:%'"
+                        ).fetchone()[0]
+                    evidence = json.loads(action.split(':', 1)[1])
+                    self.assertEqual(evidence['source'], 'allocation_closed')
+                    self.assertEqual(evidence['request'], 'original-request')
+                    self.assertEqual(evidence['job'], 'original-compute')
 
 if __name__=='__main__':unittest.main()

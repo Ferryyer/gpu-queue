@@ -179,6 +179,8 @@ class Markflow:
                 fields = document.get('fields', {})
                 if not fields or fields.get('服务器用户名') != self.config['username']:
                     continue
+                if local.get('state') == 'closed' and local.get('request', request_id) != request_id:
+                    continue
                 if local.get('state') in ['submitting', 'submission_unknown']:
                     receipt = read_json(folder/'receipt.json', {})
                     if receipt.get('record_id') or type(receipt.get('can_submit_again')) is bool or receipt.get('accepted') is True:
@@ -187,8 +189,10 @@ class Markflow:
                 initial = 'pending' if local.get('state') in ['submitted', 'submitting', 'queued', 'submission_unknown'] else 'unknown'
                 resource = self.resources.setdefault(request_id, {'id': request_id, 'status': initial, 'samples': []})
                 resource.update(type=fields.get('资源类型'), gpus=fields.get('卡数'), purpose=fields.get('用途', '')[:180])
-                if local.get('state') in ['closed', 'failed', 'rejected', 'cancelled']:
+                if local.get('state') in ['closed', 'failed', 'rejected', 'cancelled'] and resource['status'] != 'closed':
                     resource['status'] = 'closed' if local.get('state') == 'closed' else 'failed'
+                    if resource['status'] == 'closed':
+                        resource['closure'] = {'source': 'request_state', 'request': request_id}
                     record_terminal(resource, local.get('closed_recorded_at'), local.get('closed_recorded_utc'))
                 # A submission receipt is historical, not evidence that a
                 # previously online allocation is applying again after failure.
@@ -225,9 +229,16 @@ class Markflow:
                 resource['ready_message'] = message.get('message_id')
                 resource['ready_notice_consumed'] = True
                 continue
-            elif re.match(r'^GPU.*(已回收|已关闭|已终止)', title):
+            elif re.fullmatch(r'GPU\s*(?:(?:实例|资源)\s*)?已\s*(?:自动)?(?:回收|关闭|终止|销毁)[。！!]?', title):
+                requests = re.findall(r'(?m)^[ \t]*申请[：: \t]+(\S+)[ \t]*\r?$', content)
+                if set(requests) != {resource['id']}:
+                    continue
                 resource['status'] = 'closed'
+                resource.setdefault('closure', {'source': 'feishu_notice', 'request': resource['id'],
+                                                'message': message.get('message_id')})
             elif title.startswith('本次GPU申请失败') or re.match(r'^GPU.*(申请失败|启动失败|申请被拒)', title):
+                if resource['status'] == 'closed':
+                    continue
                 resource['status'] = 'failed'
             else:
                 continue
