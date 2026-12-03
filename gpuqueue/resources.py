@@ -9,6 +9,8 @@ TERMINAL_RETENTION = 7 * 24 * 60 * 60
 
 def gpu_work_pending(task):
     internal, public = task['internal'], task['public']
+    if internal.get('owner_closed'):
+        return not internal.get('gpu_return')
     if public.get('gpu_handoff') == 'artifacts_pending':
         return True
     if internal.get('gpu_return'):

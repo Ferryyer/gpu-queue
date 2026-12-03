@@ -6,6 +6,7 @@ import pwd
 import time
 
 from .core import Store, canonical, now, atomic_json, read_json, TERMINAL
+from .resources import terminal_time
 from .task_status import STATE_PHASES, archived_progress, display_time
 
 LIVE = {'ready', 'queued', 'waiting_gpu', 'checking_resources'}
@@ -14,6 +15,9 @@ RETIRED_DRAFTS = {'superseded', 'withdrawn'}
 STOPPABLE = LIVE | {'dispatching', 'starting', 'running', 'execution_unknown', 'blocked'}
 MAY_EXECUTE = (STOPPABLE - LIVE) | {'stopping'}
 EXCEPTION_STATES = {'failed', 'interrupted'}
+OWNER_SETTLED_STATES = {'execution_unknown', 'stopping', 'blocked'}
+EXECUTION_HEARTBEAT_TIMEOUT = 180
+STOP_CONFIRM_SECONDS = 60
 OUTCOMES = {'withdraw': 'withdrawn', 'stop': 'stop_requested', 'close': 'review_closed'}
 
 def execution_phase(task, internal):
@@ -125,13 +129,41 @@ def execution_attempt(task, internal):
             'request': internal.get('request_uuid'), 'job': internal.get('job_uuid'),
             'dispatch': internal.get('dispatch')}
 
-def action_snapshot(task, internal, actor):
+def can_settle_exception(task, internal, resource):
+    current = time.time()
+    probe_timeout = resource.get('probe_timeout') or resource.get('probe_timeout_at')
+    if task['state'] == 'stopping':
+        stop_at = terminal_time(task['stop_requested_at'], current)
+        return bool(stop_at and not task['stopped_at'] and (
+            current - stop_at >= STOP_CONFIRM_SECONDS or internal.get('stop_dispatch') == 'unknown'
+            or internal.get('stop_retry_consumed_at') is not None or probe_timeout))
+    if task['state'] != 'execution_unknown':
+        return task['state'] == 'blocked'
+    if resource.get('status') in {'closed', 'failed'} or probe_timeout:
+        return True
+    # A new probe or fresh measurement is evidence that the resource is
+    # still being checked. Keep the stop action while either is current.
+    sample_at = (resource.get('telemetry') or {}).get('at')
+    probe_at = (resource.get('probe') or {}).get('at') or resource.get('probe_started_at')
+    if resource.get('status') == 'online' and not sample_at:
+        return False
+    if any(current - stamp < EXECUTION_HEARTBEAT_TIMEOUT
+           for value in (sample_at, probe_at) if (stamp := terminal_time(value, current + 5)) is not None):
+        return False
+    heartbeat = (internal.get('runner_heartbeat_at') or internal.get('dispatched_at')
+                 or task['claimed_at'] or task.get('phase_updated_at'))
+    stamp = terminal_time(heartbeat, current)
+    return stamp is not None and current - stamp >= EXECUTION_HEARTBEAT_TIMEOUT
+
+
+def action_snapshot(task, internal, actor, resource):
     state = task['state']
-    reviewed = any(receipt['action'] == 'close' for receipt in task['control_receipts'])
     reconciled = (internal.get('terminal_reconciled') and internal.get('job_uuid') and
                   internal.get('dispatch') not in {'submitting', 'unknown'})
-    if not reviewed and (state == 'stopped' and task['stopped_at'] or
-                         state in EXCEPTION_STATES and reconciled):
+    if task['review_closed']:
+        return None
+    if (state == 'stopped' and task['stopped_at'] or state in EXCEPTION_STATES and reconciled
+            or can_settle_exception(task, internal, resource)):
         action = 'close'
     elif not task['stop_requested_at'] and (state in STOPPABLE or unresolved_exception(state, internal)):
         action = 'stop' if may_execute(task, internal) else 'withdraw'
@@ -188,10 +220,14 @@ class Control:
         tasks = []
         receipts = {}
         replacements = {}
+        for row in rows('task_action_receipts', ordered=True):
+            receipts.setdefault(row['task_id'], []).append(json.loads(row['receipt']))
         if browser:
             actor = cls.owner()
-            for row in rows('task_action_receipts', ordered=True):
-                receipts.setdefault(row['task_id'], []).append(json.loads(row['receipt']))
+            allocation_records = {r['id']: r for r in (heartbeat or {}).get('resources', [])}
+            row = db.execute("SELECT value FROM meta WHERE key='resources'").fetchone()
+            if row:
+                allocation_records.update(json.loads(row[0]) or {})
         for record in snapshots:
             task_id = record['id']
             task = dict(record['public'])
@@ -205,11 +241,14 @@ class Control:
             task.update(id=task_id, digest=record['digest'], approved_at=control.get('approved_at'),
                         claimed_at=control.get('claimed_at'), position=control.get('position') or 0,
                         stop_requested_at=control.get('stop_at'), stopped_at=control.get('stopped_at'))
+            matches = [receipt for receipt in receipts.get(task_id, []) if receipt['digest'] == task['digest']]
+            closed_at = next((r['at'] for r in reversed(matches) if r['outcome'] == 'review_closed'), None)
+            task.update(review_closed=closed_at is not None, review_closed_at=closed_at)
             if task['approved_at'] and task['state'] == 'ready':
                 task['state'] = 'queued'
             if task['claimed_at'] and task['state'] in LIVE:
                 task['state'] = 'dispatching'
-            if task['stop_requested_at'] and task['state'] != 'completed':
+            if task['stop_requested_at'] and task['state'] != 'completed' and not internal.get('owner_closed'):
                 was_stopping = task['state'] == 'stopping'
                 # Persisted cancellations stay cancelled across scheduler syncs.
                 task['state'] = ('stopped' if task['stopped_at'] else 'stopping'
@@ -228,12 +267,14 @@ class Control:
                 task.pop('phase_updated_at', None)
             task['phase_updated_at'] = execution_phase(task, internal)
             task['phase'] = task.get('phase') or STATE_PHASES.get(task['state'], task['state'])
+            if closed_at:
+                task.update(phase='已异常结案', phase_updated_at=closed_at)
             if not task.get('progress') and task['state'] in DELETABLE | {'starting', 'running', 'execution_unknown'}:
                 task['progress'] = archived_progress(task.get('step_records', []), task['phase_updated_at'])
             if browser and task_id not in hidden:
-                task['control_receipts'] = [receipt for receipt in receipts.get(task['id'], [])
-                                            if receipt['digest'] == task['digest']]
-                snapshot = action_snapshot(task, internal, actor)
+                task['control_receipts'] = matches
+                request = internal.get('request_uuid') or task.get('request_uuid')
+                snapshot = action_snapshot(task, internal, actor, allocation_records.get(request, {}))
                 if snapshot:
                     token = hashlib.sha256(canonical(snapshot).encode()).hexdigest()
                     task['control_action'] = {**snapshot, 'token': token}
@@ -318,7 +359,8 @@ class Control:
     def _check_delete(self, db, task):
         row = db.execute('SELECT internal FROM tasks WHERE id=?', (task['id'],)).fetchone()
         internal = json.loads(row['internal'])
-        if ((internal.get('dispatch') in {'submitting', 'unknown'} or unresolved_exception(task['state'], internal))
+        if (not task['review_closed']
+                and (internal.get('dispatch') in {'submitting', 'unknown'} or unresolved_exception(task['state'], internal))
                 and not (task['stop_requested_at'] and task['stopped_at'])):
             raise ControlError('执行状态尚未确认，不能删除此任务')
         if task['state'] not in DELETABLE and not (
@@ -365,7 +407,7 @@ class Control:
             tasks = []
             for task_id in ids:
                 task = current.get(task_id)
-                if not task or task['state'] not in {'completed', 'cancelled'}:
+                if not task or (task['state'] not in {'completed', 'cancelled'} and not task['review_closed']):
                     raise QueueChanged('待清理任务的状态已变化，请刷新后重新确认')
                 self._check_delete(db, task)
                 tasks.append(task)
@@ -517,6 +559,8 @@ class Control:
                 receipt = {**snapshot, 'at': at, 'outcome': OUTCOMES[action]}
                 if action == 'close':
                     receipt['evidence'] = evidence
+                    if snapshot['state'] in OWNER_SETTLED_STATES:
+                        self._settle_owner_close(db, receipt)
                     db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
                 elif action == 'withdraw' and snapshot['state'] == 'ready':
                     internal = json.loads(db.execute('SELECT internal FROM tasks WHERE id=?', (task_id,)).fetchone()[0])
@@ -533,6 +577,23 @@ class Control:
         if action != 'close' and not receipt.get('withdrawn_at'):
             ensure_stop_marker(self.store, task_id, digest, receipt['at'])
         return {**self.state(), 'receipt': receipt}
+
+    @staticmethod
+    def _settle_owner_close(db, receipt):
+        task_id, at = receipt['task'], receipt['at']
+        row = db.execute('SELECT public,internal FROM tasks WHERE id=?', (task_id,)).fetchone()
+        public, internal = json.loads(row['public']), json.loads(row['internal'])
+        state = 'stopped' if receipt['state'] == 'stopping' else 'interrupted'
+        if state == 'stopped':
+            db.execute('UPDATE controls SET stopped_at=? WHERE id=?', (at, task_id))
+        public.update(state=state, phase='已异常结案', phase_updated_at=at)
+        for step in public.get('step_records', []):
+            if step.get('state') == 'running':
+                step['state'] = state
+        internal.update(terminal_reconciled=True, owner_closed={
+            'at': at, 'token': receipt['token'], 'actor': receipt['actor'], 'from_state': receipt['state'],
+        })
+        db.execute('UPDATE tasks SET public=?,internal=? WHERE id=?', (canonical(public), canonical(internal), task_id))
 
     def confirm_stop(self, task_id, digest, *, stop_at=None, evidence=None):
         with self.store.connect() as db:

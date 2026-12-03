@@ -14,7 +14,7 @@ from .control import unresolved_exception
 from .feishu import FeishuAuthError, PlatformError, auth_error, command, verify_user
 from .runner import parse_smi_telemetry, validate_telemetry
 from .serverbox import FRESH_TTL_S, publish as publish_serverbox
-from .resources import record_terminal
+from .resources import allocation_closure, gpu_work_pending, record_terminal
 
 FORM = 'shrcn3qH6A3KPzzS07UzvgAUAkh'
 TRUSTED_SENDER = 'cli_aa59fbf9c878dd0b'
@@ -575,12 +575,21 @@ class Markflow:
                 return None, '前序任务的 GPU 设备归属待核查；暂不投放'
             reserved.update(devices)
         device_returns, allocation_returns = {}, {}
+        unverified_allocations = set()
+        unbound_execution = False
         for prior in self.store.tasks():
             internal = prior['internal']
+            request = internal.get('request_uuid') or prior['public'].get('request_uuid')
+            if (internal.get('owner_closed') and gpu_work_pending(prior)
+                    and not allocation_closure(self.resources.get(request, {}), request)):
+                if request:
+                    unverified_allocations.add(request)
+                else:
+                    unbound_execution = True
+                reserved.update(internal.get('gpu_uuids') or [])
             if not (receipt := internal.get('gpu_return')):
                 continue
             at = receipt['at']
-            request = internal.get('request_uuid')
             allocation_returns[request] = max(at, allocation_returns.get(request, 0))
             for device in internal.get('gpu_uuids') or ():
                 device_returns[device] = max(at, device_returns.get(device, 0))
@@ -591,6 +600,9 @@ class Markflow:
         for resource in self.resources.values():
             telemetry = resource.get('telemetry') or {}
             if resource['status'] != 'online' or resource.get('type') != required['type']:
+                continue
+            if unbound_execution or resource['id'] in unverified_allocations:
+                waiting_reason = '已异常结案的任务仍缺少 GPU 归还回执；暂不复用相关实例'
                 continue
             if resource.get('ownership') == 'unknown':
                 waiting_reason = 'GPU 申请归属待核查；暂不复用'

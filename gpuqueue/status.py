@@ -12,13 +12,15 @@ def task_status(tasks, resources, task_id=None):
     receipts = {}
     for task in tasks:
         internal, public = task['internal'], task['public']
-        request = internal.get('request_uuid')
+        request = internal.get('request_uuid') or public.get('request_uuid')
         if not request:
             continue
         if gpu_work_pending(task):
             state = 'awaiting_receipt' if public['state'] in TERMINAL else public['state']
+            if not internal.get('owner_closed'):
+                state = public.get('gpu_handoff') or state
             holds[request].append({
-                'task_id': task['id'], 'state': public.get('gpu_handoff') or state,
+                'task_id': task['id'], 'state': state,
                 'device_uuids': internal.get('gpu_uuids') or [],
             })
         proof = internal.get('gpu_return') or {}
@@ -42,6 +44,8 @@ def task_status(tasks, resources, task_id=None):
         reason = public.get('failureReason') or public.get('phase')
         if handoff == 'awaiting_receipt':
             reason = '等待执行器确认归还 GPU 设备'
+        if public.get('review_closed'):
+            reason = '已异常结案'
         sample = internal.get('gpu_admission_sample_at')
         admission = None
         if request and sample is not None:

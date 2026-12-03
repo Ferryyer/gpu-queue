@@ -72,18 +72,13 @@ class QueuePanel extends StatelessWidget {
 }
 
 class QueueStatusBadge extends StatelessWidget {
-  const QueueStatusBadge({super.key, required this.state});
-  final Object? state;
+  const QueueStatusBadge({super.key, required this.task});
+  final Map<String, dynamic> task;
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final failed = [
-      'failed',
-      'interrupted',
-      'blocked',
-      'execution_unknown',
-    ].contains(state);
-    final done = state == 'completed';
+    final failed = QueuePresentation.needsAttention(task);
+    final done = task['state'] == 'completed' || QueuePresentation.reviewClosed(task);
     final color = failed
         ? colors.error
         : done
@@ -97,7 +92,7 @@ class QueueStatusBadge extends StatelessWidget {
               ? Icons.error_outline
               : done
               ? Icons.check
-              : state == 'running'
+              : task['state'] == 'running'
               ? Icons.play_circle_outline
               : Icons.schedule,
           size: 14,
@@ -106,7 +101,7 @@ class QueueStatusBadge extends StatelessWidget {
         const SizedBox(width: 6),
         Flexible(
           child: Text(
-            QueuePresentation.taskStatus(state),
+            QueuePresentation.taskLabel(task),
             style: TextStyle(fontSize: 12, color: color),
             overflow: TextOverflow.ellipsis,
           ),
@@ -209,7 +204,7 @@ class QueueTaskRow extends StatelessWidget {
               const SizedBox(width: 12),
               SizedBox(
                 width: 88,
-                child: QueueStatusBadge(state: task['state']),
+                child: QueueStatusBadge(task: task),
               ),
               if (action != null) ...[const SizedBox(width: 12), action!],
             ],
@@ -264,7 +259,7 @@ class QueueDetailPane extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              QueueStatusBadge(state: task['state']),
+              QueueStatusBadge(task: task),
               const SizedBox(height: 8),
               Text(
                 '${task['name']}',

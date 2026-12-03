@@ -14,7 +14,7 @@ from .resources import allocation_closure, gpu_work_pending, published_resources
 from .runner import verify_handoff_outputs
 from .task_status import display_time, execution_progress
 
-from .control import Control, QueueChanged, ensure_stop_marker
+from .control import Control, EXECUTION_HEARTBEAT_TIMEOUT, QueueChanged, STOP_CONFIRM_SECONDS, ensure_stop_marker
 
 def redact(text):
     text = re.sub(r'(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+', r'\1[redacted]', text)
@@ -99,7 +99,7 @@ class Service:
         self.remote_revision = response['revision']
         for remote in response['tasks']:
             local = self.store.get(remote['id'])
-            if not local or local['digest'] != remote['digest']:
+            if not local or local['digest'] != remote['digest'] or local['internal'].get('owner_closed'):
                 continue
             previous = deepcopy(local)
             if remote.get('approved_at') and not local['internal'].get('approved_at'):
@@ -157,7 +157,8 @@ class Service:
         if any(public.get(key) != old.get(key) for key in ('state', 'phase', 'failureReason')):
             public['phase_updated_at'] = now()
         if task != previous:
-            self.store.save(task)
+            return self.store.save(task)
+        return True
 
     def original_dispatch(self, task):
         """Recover only the version-bound original allocation and command."""
@@ -201,6 +202,8 @@ class Service:
 
     def refresh_task(self, task):
         internal = task['internal']
+        if internal.get('owner_closed'):
+            return
         if internal.get('stop_requested_at') and not internal.get('stop_confirmed'):
             # A crash can leave the confirmation committed in controls before
             # the task snapshot records it. Recover it before any result I/O.
@@ -274,6 +277,8 @@ class Service:
                 if index < len(previous_steps) and previous_steps[index].get('log'):
                     step['log'] = previous_steps[index]['log']
         runner_time = display_time(status.get('updated_at') or status.get('finished_at') or status.get('started_at'))
+        if runner_time:
+            internal['runner_heartbeat_at'] = runner_time
         public['progress'] = execution_progress(public.get('progress'), logs, runner_time)
         if status['state'] in ['completed', 'failed'] and not internal.get('finished_recorded'):
             event = '当前步骤失败，后续步骤停止；已有产物保留'
@@ -449,14 +454,14 @@ class Service:
                     public['phase'] = '设备已归还；共享产物待核验'
                 elif cpu:
                     public['phase'] = 'GPU 设备已归还；等待 CPU 收尾执行器'
-                    if job_finished or time.time()-cpu > 180:
+                    if job_finished or time.time()-cpu > EXECUTION_HEARTBEAT_TIMEOUT:
                         public.update(state='execution_unknown', failureReason='CPU 收尾执行状态待核查；不会自动重跑')
                 elif internal.get('gpu_return', {}).get('exit_code') not in (None, 0) and not internal.get('stop_requested_at'):
                     public.update(state='interrupted', failureReason='GPU 执行器异常退出；CPU 收尾未启动')
             elif cpu:
                 public['phase'] = 'CPU 收尾阶段；GPU 设备已归还'
             if status['state'] in ['starting', 'running'] and (
-                    time.time()-status.get('updated_at', 0)>180 or reported_closed):
+                    time.time()-status.get('updated_at', 0) > EXECUTION_HEARTBEAT_TIMEOUT or reported_closed):
                 if job_finished:
                     public.update(state='interrupted', phase='任务中断，已有产物和日志保留', failureReason='执行进程已退出，未自动重跑；已有产物和日志保留')
                 else:
@@ -466,7 +471,8 @@ class Service:
         elif job_finished and public['state'] not in {'failed', 'interrupted'}:
             public.update(state='failed', failureReason='执行入口退出，尚未开始步骤。请查看任务日志。', entry_log=tail(job_folder/'output.log'))
         elif public['state'] not in TERMINAL and (
-                time.time()-internal.get('dispatched_at', job_status.get('at', 0)) > 180 or reported_closed):
+                time.time()-internal.get('dispatched_at', job_status.get('at', 0)) > EXECUTION_HEARTBEAT_TIMEOUT
+                or reported_closed):
             public['state'] = 'execution_unknown'
         if public['state'] == 'execution_unknown' and cpu:
             public['failureReason'] = 'CPU 收尾执行状态待核查；不会自动重跑'
@@ -551,13 +557,16 @@ class Service:
             # The closure can settle the device reservation, but does not validate the artifacts.
             if public['state'] == 'running' and public.get('phase', '').startswith('GPU 步骤已完成'):
                 public.update(state='execution_unknown', failureReason='平台已回收实例；GPU 执行器交接回执缺失，CPU 收尾暂不启动')
-        elif public['state'] in TERMINAL or public.get('phase', '').startswith('GPU 步骤已完成'):
+        elif not internal.get('owner_closed') and (
+                public['state'] in TERMINAL or public.get('phase', '').startswith('GPU 步骤已完成')):
             public['gpu_handoff'] = 'awaiting_receipt'
         self.save_if_changed(task, previous)
 
     def advance_cpu(self, task):
         internal = task['internal']
-        if (not internal.get('return_protocol') or internal.get('gpu_return', {}).get('exit_code') != 0
+        gpu_return = internal.get('gpu_return') or {}
+        if (internal.get('owner_closed') or not internal.get('return_protocol')
+                or gpu_return.get('source') != 'executor' or gpu_return.get('exit_code') != 0
                 or task['public']['state'] not in {'running', 'stopping', 'execution_unknown'}
                 or not has_cpu_tail(task)):
             return
@@ -578,16 +587,23 @@ class Service:
                 return
         task['public'].update(gpu_handoff='returned', phase='GPU 设备已归还；等待 CPU 收尾执行器')
         internal.setdefault('cpu_handoff', time.time())
-        self.save_if_changed(task, previous)
-        atomic_json(run/'cpu-handoff.json', {'digest': task['digest'], 'job': internal['job_uuid'],
-                                            'approved_at': internal['approved_at']})
+        if not self.save_if_changed(task, previous):
+            return
         # A restart may repeat the local spawn until the supervisor claims it.
         # The exclusive claim precedes all execution, including stop handling.
-        control = self.stop_control(folder)
-        with (run/'cpu-entry.log').open('ab') as log:
-            self.cpu_processes[task['id']] = subprocess.Popen(
-                ['/usr/bin/python3', '-I', str(control), 'cpu', str(folder)],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            closed = db.execute("SELECT json_extract(internal, '$.owner_closed') FROM tasks WHERE id=?",
+                                (task['id'],)).fetchone()
+            if closed[0]:
+                return
+            atomic_json(run/'cpu-handoff.json', {'digest': task['digest'], 'job': internal['job_uuid'],
+                                                'approved_at': internal['approved_at']})
+            control = self.stop_control(folder)
+            with (run/'cpu-entry.log').open('ab') as log:
+                self.cpu_processes[task['id']] = subprocess.Popen(
+                    ['/usr/bin/python3', '-I', str(control), 'cpu', str(folder)],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
 
     def stop_control(self, folder):
         target = folder/'run/stop-control.py'
@@ -601,7 +617,7 @@ class Service:
             phase += '；已用完一次自动重发机会'
         task['internal']['stop_phase'] = phase
         task['public'].update(state='stopping', phase=phase)
-        self.save_if_changed(task, previous)
+        return self.save_if_changed(task, previous)
 
     def submit_stop(self, task, request):
         previous = deepcopy(task)
@@ -627,7 +643,7 @@ class Service:
         cpu = internal.get('cpu_handoff')
         settled = internal.get('stop_confirmed') or public['state'] == 'completed'
         needs_legacy_return = not cpu and internal.get('return_protocol') and not internal.get('gpu_return')
-        if (not internal.get('stop_requested_at') or public['state'] == 'cancelled'
+        if (internal.get('owner_closed') or not internal.get('stop_requested_at') or public['state'] == 'cancelled'
                 or (settled and not needs_legacy_return)):
             return
         previous = deepcopy(task)
@@ -716,7 +732,8 @@ class Service:
             if internal['stop_dispatch'] == 'submitting' and not bound and 'stop_submitted_at' not in internal:
                 # Legacy records get a full wait window from first takeover.
                 internal['stop_submitted_at'] = time.time()
-                self.store.save(task)
+                if not self.store.save(task):
+                    return
             seen = set(internal.get('stop_receipts', []))
             if bound:
                 seen.add(bound)
@@ -794,7 +811,7 @@ class Service:
                 phase = '已核对停止命令回执，等待进程退出确认'
             elif internal['stop_dispatch'] != 'submitting':
                 phase = '停止请求提交回执待核查'
-            elif time.time()-internal['stop_submitted_at'] < 60:
+            elif time.time()-internal['stop_submitted_at'] < STOP_CONFIRM_SECONDS:
                 phase = '停止请求提交回执待核查，等待满 60 秒后再核对'
             elif internal.get('stop_retry_consumed_at') is not None:
                 phase = '停止请求提交回执待核查'
@@ -806,8 +823,8 @@ class Service:
                 internal['stop_phase'] = phase
                 public.update(state='stopping', phase=phase)
                 with self.store.connect() as db:
-                    db.execute('UPDATE tasks SET public=?, internal=? WHERE id=?',
-                               (canonical(public), canonical(internal), task['id']))
+                    if not self.store.write_snapshot(db, task):
+                        return
                     db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)',
                                (task['id'], 'stop_retry:'+task['digest']+':'+internal['stop_requested_at'], now()))
                 self.submit_stop(task, stop_request)
@@ -822,9 +839,9 @@ class Service:
         argv = ['/usr/bin/python3','-I',str(control),'stop',str(folder),request,job]
         internal.update(stop_dispatch='submitting', stop_argv=argv, stop_submitted_at=time.time(),
                         stop_request_uuid=request, stop_cwd=task['doc']['project'])
-        self.stop_pending(task, '停止请求已发送，提交回执及进程退出状态待核查', previous)
-        # Same allocation, a control-only command. No model or resource request.
-        self.submit_stop(task, request)
+        if self.stop_pending(task, '停止请求已发送，提交回执及进程退出状态待核查', previous):
+            # Same allocation, a control-only command.
+            self.submit_stop(task, request)
 
     def dispatch(self, task, selection):
         if not task['internal'].get('approved_at') or task['internal'].get('dispatch'):
@@ -861,6 +878,8 @@ class Service:
                               if process.poll() is None}
         for task in self.store.tasks():
             internal, public = task['internal'], task['public']
+            if internal.get('owner_closed'):
+                continue
             # blocked and ambiguous submissions still need receipt reconciliation.
             pending_stop = (internal.get('stop_requested_at') and not internal.get('stop_confirmed')
                             and public['state'] not in ['completed', 'cancelled'])
@@ -878,7 +897,7 @@ class Service:
             self.advance_cpu(task)
             self.process_stop(task)
         tasks = self.store.tasks()
-        active = [t for t in tasks if gpu_work_pending(t)]
+        active = [t for t in tasks if gpu_work_pending(t) and not t['internal'].get('owner_closed')]
         pending = sorted([t for t in tasks if t['internal'].get('approved_at')
                           and not t['internal'].get('dispatch') and not t['internal'].get('job_uuid')
                           and t['public']['state'] in ['queued', 'waiting_gpu', 'checking_resources']], key=lambda t: t['internal']['position'])
