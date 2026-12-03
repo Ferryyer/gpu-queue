@@ -276,7 +276,12 @@ class Service:
         runner_time = display_time(status.get('updated_at') or status.get('finished_at') or status.get('started_at'))
         public['progress'] = execution_progress(public.get('progress'), logs, runner_time)
         if status['state'] in ['completed', 'failed'] and not internal.get('finished_recorded'):
-            public['events'].append('全部步骤成功完成' if status['state'] == 'completed' else '当前步骤失败，后续步骤停止；已有产物保留')
+            event = '当前步骤失败，后续步骤停止；已有产物保留'
+            if status['state'] == 'completed':
+                event = '全部步骤成功完成'
+            elif status.get('timed_out'):
+                event = '任务达到运行硬时限；进程已退出，已有产物和日志保留'
+            public['events'].append(event)
             internal['finished_recorded'] = True
 
     def record_closed_runner(self, task, status, folder):
@@ -468,6 +473,8 @@ class Service:
         elif public['state'] == 'execution_unknown' and not (status and status['state'] == 'gpu_finished'):
             missing = ('缺少匹配原任务版本的投放回执' if evidence and not identity
                        else '缺少原作业终态或平台回收回执')
+            if status and status.get('timed_out'):
+                missing = '达到运行硬时限，进程退出待核查'
             public['failureReason'] = missing+'。'+execution_check(request_id, job_id)
         public['request_uuid'], public['job_uuid'] = request_id, job_id
         public['execution'] = {'instance_id': request_id, 'job_id': job_id,
@@ -895,7 +902,8 @@ class Service:
                 request_id = self.platform.request(task)
                 if request_id:
                     previous = deepcopy(task)
-                    task['public'].update(phase=f'GPU 申请 {request_id} 已保存，等待平台就绪通知', request_uuid=request_id)
+                    task['public'].update(phase=f'{reason}；GPU 申请 {request_id} 已保存，等待平台就绪通知',
+                                          request_uuid=request_id)
                     self.save_if_changed(task, previous)
 
     def record_release_intents(self, tasks):

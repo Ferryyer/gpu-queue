@@ -8,6 +8,7 @@ import sys
 import subprocess
 from .core import DEFAULT_ROOT, Store, HOME, SITE_URL, normalize, read_json
 from .control import Control
+from .short_tasks import setup_short_tasks, short_task_manifest
 
 CONFIG_PATH = HOME/'.config/gpuq/connection.json'
 
@@ -40,6 +41,7 @@ def main(argv=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(prog='gpuq', description='准备任务并提交到个人 GPU 任务台。执行需要本人明确授权。')
     subs = parser.add_subparsers(dest='action', required=True)
+    setup_short_tasks(subs)
     for name in ['validate', 'submit']:
         sub = subs.add_parser(name)
         sub.add_argument('--manifest', required=True, help='JSON 任务文件')
@@ -65,11 +67,21 @@ def main(argv=None):
     serve = subs.add_parser('serve')
     serve.add_argument('--config', default=str(CONFIG_PATH))
     args = parser.parse_args(argv)
-    if args.action in ['validate', 'submit']:
+    if args.action == 'short-task':
+        document = short_task_manifest(args)
+        normalize(document)
+        print(json.dumps(document, ensure_ascii=False, indent=2))
+    elif args.action in ['validate', 'submit']:
         document = json.loads(Path(args.manifest).expanduser().read_text())
         if args.action == 'validate':
             normalized, digest = normalize(document, args.source)
-            print(json.dumps({'ok': True, 'digest': digest, 'steps': [s['name'] for s in normalized['steps']], 'resources': normalized['resources'], 'note': '仅 CPU 检查通过，GPU 兼容性在运行时验证；尚未申请或使用 GPU'}, ensure_ascii=False))
+            result = {'ok': True, 'digest': digest, 'steps': [s['name'] for s in normalized['steps']], 'resources': normalized['resources'], 'note': '仅 CPU 检查通过，GPU 兼容性在运行时验证；尚未申请或使用 GPU'}
+            if 'runtime_limit_seconds' in normalized:
+                result.update(runtime_limit_seconds=normalized['runtime_limit_seconds'],
+                              inputs=normalized['inputs'],
+                              output_dir=str(DEFAULT_ROOT / 'tasks' / ('GQ-'+digest[:16]) / 'outputs'),
+                              outputs=[path for step in normalized['steps'] for path in step['outputs']])
+            print(json.dumps(result, ensure_ascii=False))
         else:
             store = Store()
             task, created = store.submit(document, args.source.capitalize() if args.source.lower() == 'claude' else 'Codex',

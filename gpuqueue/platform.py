@@ -587,6 +587,7 @@ class Markflow:
         # Confirmed pending applications do not preclude reusing an allocation.
         # Uncertain submissions above still require reconciliation before reuse.
         waiting_reason = None
+        most_available = None
         for resource in self.resources.values():
             telemetry = resource.get('telemetry') or {}
             if resource['status'] != 'online' or resource.get('type') != required['type']:
@@ -619,8 +620,11 @@ class Markflow:
             available.sort(key=lambda gpu: gpu['total_mb']-gpu['used_mb'], reverse=True)
             if len(available) >= required['gpus']:
                 return (resource, [g['uuid'] for g in available[:required['gpus']]]), ''
+            most_available = max(most_available or 0, len(available))
         if waiting_reason:
             return None, waiting_reason
+        if most_available is not None:
+            return None, f'GPU 已就绪；同一实例需要 {required["gpus"]} 卡，当前最多 {most_available} 卡满足空闲和显存要求'
         if any(r['status'] == 'online' and r.get('type') == required['type'] and telemetry_is_fresh(r) for r in self.resources.values()):
             return None, 'GPU 已就绪；当前空闲显存或并行条件尚不满足任务要求'
         replaceable = {r['id'] for r in self.replacement_candidates(task)}
