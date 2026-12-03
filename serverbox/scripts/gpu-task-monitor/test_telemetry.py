@@ -1,8 +1,12 @@
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 spec = importlib.util.spec_from_file_location('telemetry', Path(__file__).with_name('telemetry.py'))
@@ -34,7 +38,7 @@ class TelemetryTests(unittest.TestCase):
     def test_stale_error_stopped_and_future_samples_are_not_live(self):
         data = self.sample()
         self.assertTrue(t.fresh(data, now=115))
-        self.assertFalse(t.fresh(data, now=121))
+        self.assertFalse(t.fresh(dict(data, fresh_ttl_s=300), now=121))
         self.assertFalse(t.fresh(data, now=90))
         for state in ['stopped', 'error']:
             self.assertFalse(t.fresh(dict(data, state=state), now=101))
@@ -50,8 +54,8 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(t.latest(root)['gpus'][0]['temperature_c'], 63)
             self.assertEqual(json.loads(path.read_text())['state'], 'ok')
 
-    def registry(self, root, resources):
-        t.atomic_json(root/'registry.json', dict(schema=1, source='gpuq', resources=resources))
+    def registry(self, root, resources, **fields):
+        t.atomic_json(root/'registry.json', dict(schema=1, source='gpuq', resources=resources, **fields))
 
     def record(self, request, status='online', stamp=100):
         return dict(request=request, status=status, collected_at=stamp,
@@ -79,9 +83,52 @@ class TelemetryTests(unittest.TestCase):
             root = Path(folder)
             self.registry(root, [self.record('new')])
             data = t.latest(root)
-            self.assertTrue(t.fresh(data, now=185))
-            self.assertFalse(t.fresh(data, now=191))
+            self.assertEqual(data['collected_at'], 100)
+            self.assertTrue(t.fresh(data, now=235))
+            self.assertTrue(t.fresh(data, now=280))
+            self.assertFalse(t.fresh(data, now=281))
             self.assertFalse(t.fresh(data, now=90))
+
+    def test_registry_ttl_precedence_and_bounds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            record = self.record('new')
+            for override, max_age in [(None, 240), (60, 60), (1, 20), (600, 300),
+                                      ('60', 240), (True, 240), (-1, 240), (0, 240)]:
+                with self.subTest(override=override):
+                    self.registry(root, [dict(record, fresh_ttl_s=override)], fresh_ttl_s=240)
+                    data = t.latest(root)
+                    self.assertTrue(t.fresh(data, now=100 + max_age))
+                    self.assertFalse(t.fresh(data, now=101 + max_age))
+            for invalid_ttl in [float('inf'), float('nan')]:
+                data = dict(record, source='gpuq', state='ok', fresh_ttl_s=invalid_ttl)
+                self.assertTrue(t.fresh(data, now=280))
+                self.assertFalse(t.fresh(data, now=281))
+
+    def test_xml_command_suppresses_samples_past_default_and_custom_windows(self):
+        sample = dict(self.sample(), source='gpuq')
+        for ttl, now, live in [(None, 235, True), (None, 281, False),
+                               (60, 160, True), (60, 161, False)]:
+            with self.subTest(ttl=ttl, now=now), patch.object(t, 'latest', return_value=dict(sample, fresh_ttl_s=ttl)), \
+                 patch.object(t.time, 'time', return_value=now), patch.object(t.os, 'umask'), \
+                 patch.object(sys, 'argv', ['telemetry.py', 'xml']), redirect_stdout(io.StringIO()) as out:
+                t.main()
+                if live:
+                    xml = ET.fromstring(out.getvalue())
+                    self.assertEqual(xml.findtext('timestamp'), '1970-01-01T08:01:40+08:00')
+                else:
+                    self.assertEqual(out.getvalue(), '')
+
+    def test_expired_online_sample_is_distinct_from_stopped_collector(self):
+        sample = dict(self.sample(), source='gpuq')
+        self.assertEqual(t.status_text(sample, now=281).split(' · 采集于')[0],
+                         'GPU：在线 · 采样更新等待中')
+        self.assertEqual(t.status_text(dict(sample, monitor={'state': 'retry'}), now=281).split(' · 采集于')[0],
+                         'GPU：查询断开，自动重连中')
+        stopped = dict(sample, state='stopped', monitor={'state': 'retry'})
+        for data in [stopped, self.sample(), dict(self.sample(), state='error')]:
+            self.assertEqual(t.status_text(data, now=281).split(' · 采集于')[0],
+                             'GPU：已停止或数据过期')
 
     def test_invalid_registry_metrics_fail_closed(self):
         with tempfile.TemporaryDirectory() as folder:

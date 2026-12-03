@@ -12,13 +12,17 @@ import tempfile
 
 OLD = 'if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi -q -x; elif [ -x /usr/lib/wsl/lib/nvidia-smi ]; then /usr/lib/wsl/lib/nvidia-smi -q -x; fi'
 NEW = OLD[:-2] + 'elif [ -x "$HOME/.local/bin/serverbox-gpu-status" ]; then "$HOME/.local/bin/serverbox-gpu-status" xml; fi'
+SENSORS = 'if command -v sensors >/dev/null 2>&1; then sensors; fi'
+SENSORS_SEGMENT = '\techo SrvBoxSep.b64.c2Vuc29ycw==\n\t\t'
 
 
 def patch_script(path):
     if path.is_symlink() or path.stat().st_uid != os.getuid():
         return False
     raw = path.read_text()
-    if OLD not in raw:
+    patched = raw.replace(OLD, NEW).replace(
+        f'{SENSORS_SEGMENT}sensors\n', f'{SENSORS_SEGMENT}{SENSORS}\n')
+    if patched == raw:
         return False
     backup = path.with_suffix(path.suffix + '.before-gpu-monitor')
     try:
@@ -28,7 +32,7 @@ def patch_script(path):
     except FileExistsError:
         pass
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
-        stream.write(raw.replace(OLD, NEW))
+        stream.write(patched)
         temp = Path(stream.name)
     temp.chmod(stat.S_IMODE(path.stat().st_mode))
     os.replace(temp, path)
