@@ -21,7 +21,7 @@ class SnapshotPathTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.home = Path(temporary.name)
+        self.home = Path(temporary.name).resolve()
         self.project = self.home/'project'
         (self.project/'src').mkdir(parents=True)
         (self.project/'src/train.py').write_text('print("fixture")\n')
