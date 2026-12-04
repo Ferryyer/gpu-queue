@@ -395,6 +395,8 @@ class QueueTaskOverview extends StatelessWidget {
         '工作目录 / SFTP': open,
     };
     final description = (task['description'] as String?)?.trim();
+    final checks = (task['checks'] as List? ?? []).whereType<String>().toList();
+    final timeline = QueuePresentation.timeline(task);
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
@@ -481,6 +483,60 @@ class QueueTaskOverview extends StatelessWidget {
           ],
         ],
         ...details,
+        if (checks.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          ExpansionTile(
+            key: PageStorageKey('$id:preflight'),
+            dense: true,
+            tilePadding: EdgeInsets.zero,
+            expandedAlignment: Alignment.centerLeft,
+            expandedCrossAxisAlignment: CrossAxisAlignment.start,
+            leading: const Icon(Icons.check_circle_outline, size: 18),
+            title: Text('启动前检查已通过（${checks.length} 项）'),
+            children: [
+              for (final check in checks)
+                Padding(
+                  padding: const EdgeInsets.only(left: 34, bottom: 6),
+                  child: Text(check, style: theme.textTheme.bodySmall),
+                ),
+            ],
+          ),
+        ],
+        if (timeline.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Text('生命周期时间线', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          for (final event in timeline)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6, right: 10),
+                    child: Icon(
+                      Icons.circle,
+                      size: 6,
+                      color: theme.colorScheme.outline,
+                    ),
+                  ),
+                  Expanded(
+                    child: SelectableText(
+                      [
+                        event.label,
+                        if (event.at case final at?)
+                          QueuePresentation.detailTime(at),
+                        if (event.detail case final detail?
+                            when detail.isNotEmpty)
+                          detail,
+                      ].join(' · '),
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
       ],
     );
   }

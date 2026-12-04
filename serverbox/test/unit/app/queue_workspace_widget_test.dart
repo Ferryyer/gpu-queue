@@ -512,6 +512,65 @@ void main() {
     },
   );
 
+  testWidgets('detail folds preflight checks separately from the lifecycle', (
+    tester,
+  ) async {
+    final fixture = <String, dynamic>{
+      'id': 'GQ-0123456789abcdef',
+      'name': '合成任务',
+      'state': 'withdrawn',
+      'created_at': '2026-12-04T04:00:00Z',
+      'events': ['CPU 准备检查通过，等待你在网页点击开始'],
+      'checks': ['代码快照已校验', '输入路径已检查', '执行入口已检查', 'GPU 兼容性将在运行时验证'],
+      'control_receipts': [
+        {
+          'outcome': 'withdrawn',
+          'at': '2026-12-04T04:16:25.499541+00:00',
+          'actor': {'account': 'alice'},
+        },
+      ],
+    };
+    await show(
+      tester,
+      QueueTaskOverview(
+        task: fixture,
+        card: const QueueTaskActionCardData(conclusion: '已手动撤回'),
+        tasks: [fixture],
+        actions: const {},
+        onOpenTask: (_) {},
+      ),
+      size: const Size(416, 820),
+    );
+
+    final summary = find.text('启动前检查已通过（4 项）');
+    final check = find.text('GPU 兼容性将在运行时验证');
+    final timeline = find.text('生命周期时间线');
+    final submission = find.text('已提交任务 · 12-04 12:00');
+    final receipt = find.text('撤单已确认 · 12-04 12:16');
+    expect(check, findsNothing);
+    expect(timeline, findsOneWidget);
+    expect(find.text('CPU 准备检查已通过'), findsOneWidget);
+    expect(find.textContaining('在网页点击开始'), findsNothing);
+    expect(find.textContaining('alice'), findsNothing);
+    expect(
+      tester.getTopLeft(submission).dy,
+      lessThan(tester.getTopLeft(receipt).dy),
+    );
+
+    await tester.tap(summary);
+    await tester.pumpAndSettle();
+    expect(check.hitTestable(), findsOneWidget);
+    expect(
+      tester.getTopLeft(check).dy,
+      lessThan(tester.getTopLeft(timeline).dy),
+    );
+    await tester.tap(summary);
+    await tester.pumpAndSettle();
+    expect(check, findsNothing);
+    expect(receipt.hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('overview uses one title and only offers valid version links', (
     tester,
   ) async {

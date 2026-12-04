@@ -7,7 +7,7 @@ import time
 
 from .core import Store, canonical, now, atomic_json, read_json, TERMINAL
 from .resources import recover_closed_dispatch, terminal_time
-from .task_status import STATE_PHASES, archived_progress, display_time
+from .task_status import STATE_PHASES, archived_progress, display_time, preparation_event
 
 LIVE = {'ready', 'queued', 'waiting_gpu', 'checking_resources'}
 DELETABLE = {'completed', 'cancelled', 'stopped', 'failed', 'interrupted'}
@@ -274,6 +274,8 @@ class Control:
             if not task.get('progress') and task['state'] in DELETABLE | {'starting', 'running', 'execution_unknown'}:
                 task['progress'] = archived_progress(task.get('step_records', []), task['phase_updated_at'])
             if browser and task_id not in hidden:
+                if isinstance(task.get('events'), list):
+                    task['events'] = [preparation_event(event, task['state']) for event in task['events']]
                 task['control_receipts'] = matches
                 request = internal.get('request_uuid') or task.get('request_uuid')
                 snapshot = action_snapshot(task, internal, actor, allocation_records.get(request, {}))

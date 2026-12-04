@@ -3,6 +3,72 @@ import 'package:server_box/core/gpu_queue/presentation.dart';
 
 void main() {
   final now = DateTime.utc(2026, 10, 24, 12);
+  test('timeline normalizes preparation events for old and new tasks', () {
+    for (final event in [
+      'CPU 准备检查通过，等待你在网页点击开始',
+      'CPU 准备检查通过，等待本人启动授权',
+      'CPU 准备检查已通过',
+      '准备检查已通过，等待点击开始',
+    ]) {
+      for (final state in [
+        'ready',
+        'running',
+        'withdrawn',
+        'completed',
+        'failed',
+      ]) {
+        final rows = QueuePresentation.timeline({
+          'state': state,
+          'events': [event],
+        });
+        expect(
+          rows.first.label,
+          state == 'ready' ? '准备检查已通过，等待点击开始' : 'CPU 准备检查已通过',
+          reason: '$state / $event',
+        );
+      }
+    }
+  });
+
+  test(
+    'timeline orders receipts by recorded time with compact Beijing dates',
+    () {
+      final rows = QueuePresentation.timeline({
+        'state': 'stopped',
+        'created_at': '2026-12-03T16:00:00Z',
+        'approved_at': '2026-12-04T04:10:00Z',
+        'claimed_at': '2026-12-04T04:12:00Z',
+        'step_records': [
+          {'started_at': '2026-12-04T04:13:00Z'},
+        ],
+        'stopped_at': '2026-12-04T04:17:00Z',
+        'events': ['CPU 准备检查通过，等待你在网页点击开始', '你在网页点击了开始，授权执行这一版完整流程'],
+        'control_receipts': [
+          {'outcome': 'review_closed', 'at': '2026-12-04T04:18:00Z'},
+          {
+            'outcome': 'stop_requested',
+            'at': '2026-12-04T04:16:25.499541+00:00',
+            'actor': {'account': 'alice'},
+            'evidence': '合成回执',
+          },
+        ],
+      });
+      expect(rows.map((row) => row.label), [
+        '已提交任务',
+        'CPU 准备检查已通过',
+        '已确认启动授权',
+        '正在派发任务',
+        '任务已开始运行',
+        '已记录停止请求',
+        '已证实终止',
+        '已异常结案',
+      ]);
+      expect(rows[5].detail, '合成回执');
+      expect(QueuePresentation.detailTime(rows[5].at!), '12-04 12:16');
+      expect(QueuePresentation.detailTime(rows.first.at!), '12-04 00:00');
+    },
+  );
+
   test('task update time uses real timestamps with a single UTC format', () {
     final seconds = now.millisecondsSinceEpoch / 1000;
     for (final value in [
@@ -347,7 +413,7 @@ void main() {
       };
       final live = QueuePresentation.taskActionCard(running);
       expect(live.conclusion, '正在执行：模型训练');
-      expect(live.detail, contains('12:02:00 UTC'));
+      expect(live.detail, contains('10-24 20:02'));
       expect(live.progress, [
         (label: 'Epoch 2.5', fraction: null),
         (label: 'Step 25 / 100', fraction: 0.25),

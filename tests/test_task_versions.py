@@ -57,6 +57,36 @@ class TaskVersionTests(unittest.TestCase):
     def withdraw(self, task, token):
         return self.control.confirm_action(task['id'], task['digest'], 'withdraw', token)
 
+    def test_preparation_event_uses_projected_state_and_keeps_the_saved_history(self):
+        task = self.submit()
+        task_id = task['id']
+        passed = 'CPU 准备检查已通过'
+        waiting = '准备检查已通过，等待点击开始'
+        self.assertIn(passed, task['public']['events'])
+        self.assertIn(waiting, self.tasks()[task_id]['events'])
+
+        legacy = 'CPU 准备检查通过，等待你在网页点击开始'
+        history = ['代码和配置已固定版本', legacy]
+        task['public']['events'] = history
+        for state in ('ready', 'running', 'completed', 'failed'):
+            with self.subTest(state=state):
+                task['public']['state'] = state
+                self.store.save(task)
+                view = self.tasks()[task_id]
+                self.assertEqual(view['events'], [history[0], waiting if state == 'ready' else passed])
+                self.assertEqual(view['checks'], task['public']['checks'])
+                self.assertEqual(self.store.get(task_id)['public']['events'], history)
+        task['public']['state'] = 'ready'
+        self.store.save(task)
+        stamp = '2026-12-04T04:16:25.499541+00:00'
+        with patch('gpuqueue.control.now', return_value=stamp):
+            self.withdraw(task, self.confirmation(task))
+        view = self.tasks()[task_id]
+        self.assertEqual(view['state'], 'withdrawn')
+        self.assertEqual(view['events'], [history[0], passed])
+        self.assertEqual(view['control_receipts'][0]['at'], stamp)
+        self.assertEqual(self.store.get(task_id)['public']['events'], history)
+
     def test_legacy_ready_replaced_with_durable_history_and_distinct_approval(self):
         old = self.submit()
         old_folder = self.folder(old)

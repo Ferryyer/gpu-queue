@@ -54,7 +54,7 @@ def replay(browser_name):
         for target in (row, detail):
             expect(target).to_contain_text('Step 803/850')
             expect(target).to_contain_text('日志更新时间')
-            expect(target).to_contain_text('20:00:00')
+            expect(target).to_contain_text('12-01 20:00')
             expect(target).not_to_contain_text('等待 GPU 执行入口领取任务')
 
         task['progress'] = {'source': 'step_log', 'updated_at': stamp, 'step_index': 0}
@@ -69,13 +69,64 @@ def replay(browser_name):
         for target in (row, detail):
             expect(target).to_contain_text('Synthetic training error')
             expect(target).not_to_contain_text('等待 GPU 执行入口领取任务')
+
+        legacy = 'CPU 准备检查通过，等待你在网页点击开始'
+        task.update(state='ready', events=[legacy], checks=[
+            '代码快照已校验', '输入路径已检查', '执行入口已检查', 'GPU 兼容性将在运行时验证',
+        ], created_at='2026-12-04T04:00:00Z')
+        page.locator('#refresh').click()
+        page.locator('[data-filter="all"]').click()
+        checks = detail.locator('.preflight')
+        summary = checks.get_by_text('启动前检查已通过（4 项）', exact=False)
+        gpu_check = checks.get_by_text('GPU 兼容性将在运行时验证', exact=True)
+        expect(summary).to_be_visible()
+        expect(gpu_check).to_be_hidden()
+        expect(detail.locator('.lifecycle')).to_have_count(0)
+        summary.click()
+        expect(gpu_check).to_be_visible()
+        page.locator('#refresh').click()
+        expect(gpu_check).to_be_visible()
+        detail.locator('[data-detail-tab="events"]').click()
+        timeline = detail.locator('.lifecycle')
+        expect(timeline.locator('li')).to_have_text(['已提交任务 · 12-04 12:00', '准备检查已通过，等待点击开始'])
+        expect(checks).to_have_count(0)
+
+        task['control_receipts'] = [{
+            'outcome': 'withdrawn', 'actor': {'account': 'alice'},
+            'at': '2026-12-04T04:16:25.499541+00:00',
+        }]
+        task.update(state='withdrawn', phase='已撤回', phase_updated_at=task['control_receipts'][0]['at'])
+        page.locator('#refresh').click()
+        expect(timeline.locator('li')).to_have_text([
+            '已提交任务 · 12-04 12:00', 'CPU 准备检查已通过', '撤单已确认 · 12-04 12:16',
+        ])
+        task.pop('control_receipts')
+        for state, phase in [('completed', '已完成'), ('failed', '运行失败')]:
+            task.update(state=state, phase=phase)
+            page.locator('#refresh').click()
+            expect(detail.locator('.detail-header')).to_contain_text(phase)
+            expect(timeline).to_contain_text('CPU 准备检查已通过')
+            expect(detail).not_to_contain_text('等待点击开始')
+
+        task.update(state='stopped', phase='任务已停止', approved_at='2026-12-04T04:10:00Z',
+                    claimed_at='2026-12-04T04:12:00Z', stopped_at='2026-12-04T04:17:00Z',
+                    step_records=[{'started_at': '2026-12-04T04:13:00Z'}], control_receipts=[
+                        {'outcome': 'review_closed', 'at': '2026-12-04T04:18:00Z', 'evidence': '合成回执'},
+                        {'outcome': 'stop_requested', 'at': '2026-12-04T04:16:25.499541+00:00'},
+                    ])
+        page.locator('#refresh').click()
+        expect(timeline.locator('li')).to_have_text([
+            '已提交任务 · 12-04 12:00', 'CPU 准备检查已通过', '已确认启动授权 · 12-04 12:10',
+            '正在派发任务 · 12-04 12:12', '任务已开始运行 · 12-04 12:13',
+            '已记录停止请求 · 12-04 12:16', '已证实终止 · 12-04 12:17', '已异常结案 · 12-04 12:18 · 合成回执',
+        ])
         page.set_viewport_size({'width': 390, 'height': 844})
         row.click()
         expect(detail).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert not errors, errors
         browser.close()
-    print(f'{browser_name}: claim, 803/850, evidence time, fallback, failure and history filter passed')
+    print(f'{browser_name}: task progress, collapsible checks, lifecycle order, receipt times and terminal copy passed')
 
 
 if __name__ == '__main__':
