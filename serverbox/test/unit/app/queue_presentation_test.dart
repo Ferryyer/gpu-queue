@@ -75,6 +75,18 @@ void main() {
     expect(QueuePresentation.requirements(task), '申请 GPU：1 张 GPU · 每卡显存：2 GB');
     expect(QueuePresentation.version(task), 'abc123');
   });
+  test('closed reviews move to history and can be cleaned up', () {
+    for (final state in ['interrupted', 'stopped', 'failed']) {
+      final task = <String, dynamic>{'state': state, 'review_closed': true};
+      expect(QueuePresentation.matches(task, 'failed'), isFalse);
+      expect(QueuePresentation.matches(task, 'history'), isTrue);
+      expect(QueuePresentation.canCleanup(task), isTrue);
+      expect(QueuePresentation.taskLabel(task), '已异常结案');
+    }
+    final failed = <String, dynamic>{'state': 'failed'};
+    expect(QueuePresentation.matches(failed, 'failed'), isTrue);
+    expect(QueuePresentation.canCleanup(failed), isFalse);
+  });
   test('superseded and withdrawn drafts appear in history only', () {
     for (final entry in {'superseded': '已被替代', 'withdrawn': '已撤回'}.entries) {
       final task = <String, dynamic>{'state': entry.key};

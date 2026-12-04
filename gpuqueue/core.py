@@ -306,7 +306,18 @@ class Store:
 
     def save(self, task):
         with self.connect() as connection:
-            connection.execute('UPDATE tasks SET public=?, internal=? WHERE id=?', (canonical(task['public']), canonical(task['internal']), task['id']))
+            return self.write_snapshot(connection, task)
+
+    @staticmethod
+    def write_snapshot(connection, task):
+        # An owner can close the task while the scheduler has a snapshot in
+        # memory. Only a writer that has seen the closure may update it.
+        internal = task['internal']
+        return connection.execute(
+            "UPDATE tasks SET public=?, internal=? WHERE id=? AND json_extract(internal, '$.owner_closed.token') IS ?",
+            (canonical(task['public']), canonical(internal), task['id'],
+             (internal.get('owner_closed') or {}).get('token')),
+        ).rowcount == 1
 
     def metadata(self, key, value=None):
         with self.connect() as connection:

@@ -134,10 +134,10 @@ class LocalTests(unittest.TestCase):
             self.assertEqual(request('POST',delete_path,{'digest':'0'*64},forbidden)[0],403)
             self.assertEqual(request('POST',delete_path,{'digest':'0'*64},headers)[0],200)
             self.assertNotIn(self.ids[0],[t['id'] for t in self.control.state()['tasks']])
-            # Reuse the same HTTP stop endpoint for a claimed, blocked task.
+            # Reuse the same HTTP stop endpoint while an execution can still be reached.
             state=self.control.start(self.ids[1],'1'*64)
             self.control.claim(self.ids[1],'1'*64,state['revision'])
-            task=self.store.get(self.ids[1]);task['public']['state']='blocked'
+            task=self.store.get(self.ids[1]);task['public']['state']='execution_unknown'
             task['public'].update(phase='等待 GPU 执行入口领取任务',failureReason='无法唯一确认原计算回执')
             task['internal']['dispatch']='unknown';self.store.save(task)
             stop_path='/api/tasks/'+self.ids[1]+'/stop'

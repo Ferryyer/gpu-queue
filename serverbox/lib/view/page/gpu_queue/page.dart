@@ -271,7 +271,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
       'withdraw' when snapshot['state'] == 'ready' => '草稿将移入历史，原快照保留。',
       'withdraw' => '任务将移出执行队列。已提交的 GPU 申请仍按平台状态处理。',
       'stop' => '服务器将请求停止这一执行尝试并核查退出。已写入的日志和产物保留。',
-      _ => '记录已核实的结果和依据，保留任务状态、日志和产物。',
+      _ => '填写核查依据后，任务将归档。日志与产物保留，GPU 是否归还以执行器或平台回执为准。',
     };
     var evidence = '';
     final confirmed = await showDialog<String>(
@@ -366,17 +366,16 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
   }
 
   Future<void> _cleanup(QueueSession queue) async {
-    final candidates = queue.tasks.where((t) => const ['completed', 'cancelled'].contains(t['state'])).toList();
+    final candidates = queue.tasks.where(QueuePresentation.canCleanup).toList();
     if (candidates.isEmpty || _deleting) return;
     final ids = candidates.map((t) => t['id'] as String).toList();
     final identity = queue.identity();
     var revision = queue.revision;
-    final completed = candidates.where((t) => t['state'] == 'completed').length;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text('清理 ${ids.length} 个 GPU 任务？'),
-        content: Text('当前任务服务中的 $completed 个已完成任务和 ${ids.length - completed} 个已取消任务将从列表移除，不受搜索筛选影响。\n\n工作目录、日志与产物保留。正在运行和等待中的任务不受影响。'),
+        content: const Text('当前服务中已完成、已取消及已异常结案的任务记录将从列表移除。工作目录、日志与产物保留。'),
         actions: [
           TextButton(onPressed: () => Navigator.of(context, rootNavigator: true).pop(false), child: const Text('取消')),
           FilledButton(onPressed: () => Navigator.of(context, rootNavigator: true).pop(true), child: const Text('确认清理')),
@@ -490,7 +489,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         final deleteSupported = queue.snapshot['capabilities'] is Map &&
             queue.snapshot['capabilities']['task_delete'] == true;
         final canDelete = connected && deleteSupported && !queue.acting && !queue.loading && !_deleting;
-        final cleanupCount = queue.tasks.where((t) => const ['completed', 'cancelled'].contains(t['state'])).length;
+        final cleanupCount = queue.tasks.where(QueuePresentation.canCleanup).length;
         final sshAvailable = ssh != null && !ssh.isClosed;
         final fresh = queue.resources.any(
           (r) => QueueTarget.fresh(r, DateTime.now(), connected: connected),
@@ -512,7 +511,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
           int timestamp(Map<String, dynamic> t) =>
               QueuePresentation.taskSortTime(t)?.millisecondsSinceEpoch ?? 0;
 
-          int priority(Map<String, dynamic> t) => QueuePresentation.attentionStates.contains(t['state']) ? 0
+          int priority(Map<String, dynamic> t) => QueuePresentation.needsAttention(t) ? 0
               : t['state'] == 'ready' ? 1 : QueuePresentation.runningStates.contains(t['state']) ? 2
               : QueuePresentation.waitingStates.contains(t['state']) ? 3 : 4;
           tasks.sort((a, b) {
@@ -763,13 +762,13 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                 ),
                               ),
                               Text(
-                                '${queue.tasks.where((t) => t['state'] == 'ready').length} 个待开始 · ${queue.tasks.where((t) => QueuePresentation.attentionStates.contains(t['state'])).length} 个需处理',
+                                '${queue.tasks.where((t) => t['state'] == 'ready').length} 个待开始 · ${queue.tasks.where(QueuePresentation.needsAttention).length} 个需处理',
                                 style: Theme.of(context).textTheme.bodySmall,
                               ),
                               if (!widget.overview && widget.serverFilter == null)
                                 IconButton(
                                   tooltip: !deleteSupported ? '请先更新个人任务服务以启用删除'
-                                      : '清理已完成 / 已取消（$cleanupCount）',
+                                      : '清理历史（$cleanupCount）',
                                   onPressed: canDelete && cleanupCount > 0 ? () => _cleanup(queue) : null,
                                   icon: const Icon(Icons.delete_sweep_outlined),
                                 ),
@@ -1221,7 +1220,8 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                   receipt['attempt']?['job'],
                   receipt['evidence'],
                 ].whereType<String>().join(' · ')),
-              if (task['state'] == 'stopped' && task['stopped_at'] != null)
+              if (task['state'] == 'stopped' && task['stopped_at'] != null &&
+                  !QueuePresentation.reviewClosed(task))
                 SelectableText('已证实终止 · ${task['stopped_at']}'),
               for (final line in [
                 ...(task['checks'] as List? ?? []),

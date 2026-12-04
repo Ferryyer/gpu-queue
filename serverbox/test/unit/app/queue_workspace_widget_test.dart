@@ -89,6 +89,16 @@ void main() {
     expect(find.byTooltip('请先停止任务并等待服务器确认'), findsOneWidget);
   });
 
+  testWidgets('a closed review shows a neutral archive badge', (tester) async {
+    await show(tester, QueueTaskRow(
+      task: {...task, 'review_closed': true},
+      selected: false,
+      onTap: () {},
+    ));
+    expect(find.text('已异常结案'), findsOneWidget);
+    expect(find.byIcon(Icons.error_outline), findsNothing);
+  });
+
   testWidgets('employee welcome and overview work with large text on narrow screens', (tester) async {
     for (final dark in [false, true]) {
       var adds = 0, guides = 0;

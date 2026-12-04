@@ -4,6 +4,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+import time
 from unittest.mock import Mock, patch
 
 from playwright.sync_api import sync_playwright, expect
@@ -11,6 +12,53 @@ from playwright.sync_api import sync_playwright, expect
 from gpuqueue.control import Control
 from gpuqueue.core import Store
 from gpuqueue.web import Handler
+
+
+def replay_close(page, base, store, manifest, home):
+    with patch('gpuqueue.core.HOME', home):
+        expired, _ = store.submit({**manifest, 'title': 'Synthetic silent expiry'})
+        blocked, _ = store.submit({**manifest, 'title': 'Synthetic blocked execution'})
+    expired['public']['state'] = 'execution_unknown'
+    expired['internal'].update(request_uuid='fixture-allocation', job_uuid='fixture-job',
+                               dispatch='submitted', dispatched_at=time.time()-3600)
+    blocked['public']['state'] = 'blocked'
+    blocked['internal']['dispatch'] = 'unknown'
+    for task in (expired, blocked):
+        store.save(task)
+
+    page.set_viewport_size({'width': 1400, 'height': 960})
+    page.goto(base + '/?task=' + expired['id'])
+    attention = page.locator('#stats .attention .stat-value')
+    expect(attention).to_have_text('03')
+    for task, count in [(expired, '02'), (blocked, '01')]:
+        row = page.locator(f'[data-id="{task["id"]}"]')
+        row.click()
+        page.get_by_role('button', name='异常结案', exact=True).click()
+        page.locator('#confirm-stop').click()
+        expect(page.locator('#stop-error')).to_have_text('请填写核查依据。')
+        page.locator('#stop-evidence').fill('Synthetic runner and allocation records checked')
+        with page.expect_response(lambda response: response.url.endswith('/' + task['id'] + '/close')) as result:
+            page.locator('#confirm-stop').click()
+        assert result.value.status == 200
+        expect(attention).to_have_text(count)
+        expect(row.locator('.badge')).to_have_text('已异常结案')
+        expect(page.locator('#detail .badge')).to_have_text('已异常结案')
+        expect(row.locator('xpath=preceding-sibling::div[contains(@class,"section-label")][1]')).to_contain_text('已归档')
+
+    page.locator('[data-filter="history"]').click()
+    expect(page.locator('#cleanup-history')).to_have_text('清理历史（2）')
+    page.set_viewport_size({'width': 320, 'height': 844})
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.set_viewport_size({'width': 1400, 'height': 960})
+    page.once('dialog', lambda dialog: dialog.accept())
+    page.get_by_role('button', name='删除任务记录').click()
+    expect(page.locator(f'[data-id="{blocked["id"]}"]')).to_have_count(0)
+    expect(page.locator('#cleanup-history')).to_have_text('清理历史（1）')
+    page.once('dialog', lambda dialog: dialog.accept())
+    page.locator('#cleanup-history').click()
+    expect(page.locator(f'[data-id="{expired["id"]}"]')).to_have_count(0)
+    expect(page.locator('#cleanup-history')).to_be_hidden()
+    expect(attention).to_have_text('01')
 
 
 def main():
@@ -36,7 +84,8 @@ def main():
         with patch('gpuqueue.core.HOME', home):
             retry, _ = store.submit({**manifest, 'title': 'Synthetic retry'}, retry_of=failed['id'])
         # Speculative browser connections must not block application requests.
-        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        with (ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server,
+              patch.object(Control, 'owner', return_value={'uid': 1000, 'account': 'fixture-owner'})):
             server.control = Control(store)
             server.assets = Path(__file__).resolve().parents[1] / 'web'
             server.host_monitor = Mock()
@@ -105,12 +154,13 @@ def main():
                             failed_title.click()
                         expect(latest_retry).to_be_visible()
                         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
+                    replay_close(page, base, store, manifest, home)
                     assert not errors, errors
                     browser.close()
             finally:
                 server.shutdown()
                 worker.join()
-    print(f'{args.browser} passed: stale start, draft history, withdrawal, logs and retry navigation at 320–1400 px.')
+    print(f'{args.browser} passed: task versions, owner closure, attention counts, single deletion and history cleanup.')
 
 
 if __name__ == '__main__':

@@ -14,7 +14,7 @@ from .control import unresolved_exception
 from .feishu import FeishuAuthError, PlatformError, auth_error, command, verify_user
 from .runner import parse_smi_telemetry, validate_telemetry
 from .serverbox import FRESH_TTL_S, publish as publish_serverbox
-from .resources import record_terminal
+from .resources import allocation_closure, gpu_work_pending, record_terminal, terminal_time
 
 FORM = 'shrcn3qH6A3KPzzS07UzvgAUAkh'
 TRUSTED_SENDER = 'cli_aa59fbf9c878dd0b'
@@ -196,6 +196,8 @@ class Markflow:
                 initial = 'pending' if local.get('state') in ['submitted', 'submitting', 'queued', 'submission_unknown'] else 'unknown'
                 resource = self.resources.setdefault(request_id, {'id': request_id, 'status': initial, 'samples': []})
                 resource.update(type=fields.get('资源类型'), gpus=fields.get('卡数'), purpose=fields.get('用途', '')[:180])
+                if created_at := terminal_time(local.get('created_at'), time.time()):
+                    resource['request_created_at'] = created_at
                 resource['ownership'] = 'queue' if resource.get('owned_by_gpuq') is True else 'member'
                 resource.pop('ownership_conflict', None)
                 if local.get('state') in ['closed', 'failed', 'rejected', 'cancelled'] and resource['status'] != 'closed':
@@ -523,7 +525,8 @@ class Markflow:
                          'digest': task['digest']}
         if task['internal'].get('approval_receipt_id'):
             authorization.update(source='gpuq_chat_start', receipt_id=task['internal']['approval_receipt_id'])
-        atomic_json(state_file, {'state': 'submitting', 'request': request_id, 'task': task['id'], 'created_at': now(), 'release_when_done': release_when_done, 'authorization': authorization, 'timeout_replacement': replacement})
+        created_at = now()
+        atomic_json(state_file, {'state': 'submitting', 'request': request_id, 'task': task['id'], 'created_at': created_at, 'release_when_done': release_when_done, 'authorization': authorization, 'timeout_replacement': replacement})
         task['internal']['request_uuid'] = request_id
         task['public']['request_uuid'] = request_id
         if replacement:
@@ -532,7 +535,8 @@ class Markflow:
                                   phase_updated_at=replacement['at'])
             task['public']['events'].append(replacement['reason']+'；不代表旧实例已回收')
         self.store.save(task)
-        self.resources[request_id] = {'id': request_id, 'status': 'pending', 'recorded_phase': 'submitting', 'type': resource['type'], 'gpus': resource['gpus'], 'samples': [], 'ownership': 'queue', 'owned_by_gpuq': True, 'release_when_done': release_when_done}
+        self.resources[request_id] = {'id': request_id, 'status': 'pending', 'recorded_phase': 'submitting', 'type': resource['type'], 'gpus': resource['gpus'], 'samples': [], 'ownership': 'queue', 'owned_by_gpuq': True, 'release_when_done': release_when_done,
+                                      'request_created_at': created_at}
         self.persist()
         try:
             relative = str((folder/'request.json').relative_to(self.home))
@@ -575,12 +579,23 @@ class Markflow:
                 return None, '前序任务的 GPU 设备归属待核查；暂不投放'
             reserved.update(devices)
         device_returns, allocation_returns = {}, {}
+        unverified_allocations = set()
+        current = time.time()
+        unbound_closed_at = 0
         for prior in self.store.tasks():
             internal = prior['internal']
+            request = internal.get('request_uuid') or prior['public'].get('request_uuid')
+            owner_closed = internal.get('owner_closed')
+            if owner_closed and gpu_work_pending(prior):
+                if not request or owner_closed.get('dispatch_unverified'):
+                    closed_at = terminal_time(owner_closed.get('at'), current)
+                    unbound_closed_at = max(unbound_closed_at, closed_at or current)
+                elif not allocation_closure(self.resources.get(request, {}), request):
+                    unverified_allocations.add(request)
+                    reserved.update(internal.get('gpu_uuids') or [])
             if not (receipt := internal.get('gpu_return')):
                 continue
             at = receipt['at']
-            request = internal.get('request_uuid')
             allocation_returns[request] = max(at, allocation_returns.get(request, 0))
             for device in internal.get('gpu_uuids') or ():
                 device_returns[device] = max(at, device_returns.get(device, 0))
@@ -591,6 +606,14 @@ class Markflow:
         for resource in self.resources.values():
             telemetry = resource.get('telemetry') or {}
             if resource['status'] != 'online' or resource.get('type') != required['type']:
+                continue
+            # A request recorded after an unidentified execution was closed
+            # cannot be its original allocation. A fresh sample alone does
+            # not establish when the request was created.
+            requested_at = terminal_time(resource.get('request_created_at'), current)
+            if (resource['id'] in unverified_allocations
+                    or unbound_closed_at and (requested_at is None or requested_at <= unbound_closed_at)):
+                waiting_reason = '已异常结案的任务仍缺少 GPU 归还回执；暂不复用相关实例'
                 continue
             if resource.get('ownership') == 'unknown':
                 waiting_reason = 'GPU 申请归属待核查；暂不复用'

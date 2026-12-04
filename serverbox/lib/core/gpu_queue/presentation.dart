@@ -34,7 +34,7 @@ abstract final class QueuePresentation {
   static const controlOutcomes = {
     'withdrawn': '撤单已确认',
     'stop_requested': '已记录停止请求',
-    'review_closed': '异常已结案',
+    'review_closed': '已异常结案',
   };
 
   static num? _number(Object? value) =>
@@ -95,7 +95,7 @@ abstract final class QueuePresentation {
 
   static DateTime? taskSortTime(Map<String, dynamic> task) {
     final times = [
-      for (final key in ['updated_at', 'created_at', 'approved_at', 'claimed_at', 'stop_requested_at', 'stopped_at'])
+      for (final key in ['updated_at', 'created_at', 'approved_at', 'claimed_at', 'stop_requested_at', 'stopped_at', 'review_closed_at'])
         taskTime(task[key]),
       for (final step in (task['step_records'] as List? ?? []).whereType<Map>()) ...[
         taskTime(step['started_at']), taskTime(step['finished_at']),
@@ -119,17 +119,27 @@ abstract final class QueuePresentation {
   static const runningStates = {'running', 'starting', 'stopping'};
   static const retiredDraftStates = {'superseded', 'withdrawn'};
 
+  static bool reviewClosed(Map<String, dynamic> task) => task['review_closed'] == true;
+  static bool needsAttention(Map<String, dynamic> task) =>
+      !reviewClosed(task) && attentionStates.contains(task['state']);
+  static bool canCleanup(Map<String, dynamic> task) =>
+      reviewClosed(task) || const {'completed', 'cancelled'}.contains(task['state']);
+  static String taskLabel(Map<String, dynamic> task) =>
+      reviewClosed(task) ? '已异常结案' : taskStatus(task['state']);
+
   static bool matches(Map<String, dynamic> task, String filter) => switch (filter) {
     'ready' => task['state'] == 'ready',
     'waiting' => waitingStates.contains(task['state']),
     'running' => runningStates.contains(task['state']),
-    'failed' => attentionStates.contains(task['state']),
-    'history' => retiredDraftStates.contains(task['state']) ||
+    'failed' => needsAttention(task),
+    'history' => reviewClosed(task) || retiredDraftStates.contains(task['state']) ||
         {'completed', 'stopped', 'cancelled', 'failed', 'interrupted'}.contains(task['state']),
     _ => true,
   };
 
-  static String nextAction(Map<String, dynamic> task) => switch (task['state']) {
+  static String nextAction(Map<String, dynamic> task) => reviewClosed(task)
+      ? '核查依据见事件。可以查看任务日志和已有产物。'
+      : switch (task['state']) {
     'ready' => '检查资源需求和固定版本后，点击开始。准备完成的任务不会占用 GPU。',
     'queued' => '已收到启动授权，等待调度。无需重复提交。',
     'waiting_gpu' => '正在等待满足资源条件，具体原因见任务阶段。请核对申请回执、显存与已有任务；回执不明时不要重复申请。',
@@ -149,7 +159,7 @@ abstract final class QueuePresentation {
   /// Deliberately excludes logs, paths, hostnames and credentials.
   static String handoff(Map<String, dynamic> task) =>
       '请检查 Inspire Queue 任务 ${task['id']}（版本 ${version(task)}）。\n'
-      '状态：${taskStatus(task['state'])}\n'
+      '状态：${taskLabel(task)}\n'
       '资源：${compactRequirements(task)}\n'
       '${taskUpdated(task)}\n'
       '下一步：${nextAction(task)}\n'

@@ -17,6 +17,8 @@ from gpuqueue.runner import execute
 from gpuqueue import runner
 from gpuqueue.service import Service
 from gpuqueue.platform import Markflow
+from gpuqueue.resources import gpu_work_pending, terminal_time
+from gpuqueue.status import task_status
 
 class QueueTests(unittest.TestCase):
  def setUp(self):
@@ -1143,6 +1145,268 @@ class BlockedStopTests(unittest.TestCase):
         self.assertEqual(read_json(self.folder/'run/stop.json')['at'], first['stop_requested_at'])
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM queue_audit WHERE action LIKE 'browser_stop:%'").fetchone()[0], 1)
+
+    def shown(self):
+        return next(task for task in self.control.state()['tasks'] if task['id'] == self.task['id'])
+
+    def confirm_close(self, snapshot, evidence='Synthetic platform and runner records checked'):
+        return self.control.confirm_action(self.task['id'], self.task['digest'], 'close', snapshot['token'], evidence)
+
+    def test_silent_expiry_can_be_closed_without_a_platform_notice_or_executor_receipt(self):
+        self.blocked(dispatch='submitted')
+        self.service.sync()
+        stale = self.store.get(self.task['id'])
+        stale['doc']['steps'] = [{'executor': 'gpu'}, {'executor': 'cpu'}]
+        with self.store.connect() as db:
+            db.execute('UPDATE tasks SET doc=? WHERE id=?', (canonical(stale['doc']), stale['id']))
+        current = time.time()
+        start = current-18*3600-181
+        device = 'GPU-fixture'
+        stale['internal'].update(job_uuid='compute-job', return_protocol=1, gpu_uuids=[device], dispatched_at=start)
+        stale['public']['state'] = 'running'
+        self.store.save(stale)
+        status_path = self.folder/'run/status.json'
+        atomic_json(status_path, {'state': 'running', 'started_at': start, 'updated_at': start+18*3600,
+                                  'stage': 0, 'steps': [{'state': 'running'}]})
+        step_log = self.folder/'run/step-0.log'
+        step_log.write_text('kept log')
+        checkpoint = self.folder/'outputs/checkpoint'
+        checkpoint.parent.mkdir()
+        checkpoint.write_text('kept checkpoint')
+        self.platform.resources['original'] = {'id': 'original', 'status': 'unknown'}
+        self.platform.persist()
+        self.service.tick()
+        shown = self.shown()
+        self.assertEqual(shown['state'], 'execution_unknown')
+        self.assertFalse(shown['review_closed'])
+        action = shown['control_action']
+        self.assertEqual(action['action'], 'close')
+        with self.assertRaises(ControlError):
+            self.confirm_close(action, ' ')
+        with self.assertRaises(ControlError):
+            self.confirm_close(action, 'x'*501)
+        result = self.confirm_close(action)
+        self.assertEqual(self.confirm_close(action)['receipt'], result['receipt'])
+        with self.assertRaises(ControlError):
+            self.confirm_close(action, 'Different evidence')
+        self.assertEqual(self.shown()['review_closed_at'], result['receipt']['at'])
+        self.assertNotIn('control_action', self.shown())
+        self.assertFalse(self.store.save(stale))
+        # A late status and a new sample are insufficient to give the device back.
+        atomic_json(status_path, {'state': 'gpu_finished', 'updated_at': time.time(), 'steps': []})
+        self.idle_resource('original')
+        self.platform.request.side_effect = lambda task: Markflow.request(self.platform, task)
+        self.platform.lark = Mock(side_effect=AssertionError('Unexpected platform request'))
+        self.restart()
+        with patch('gpuqueue.service.subprocess.Popen') as spawn:
+            self.service.tick()
+        spawn.assert_not_called()
+        self.platform.submit_job.assert_not_called()
+        self.platform.lark.assert_not_called()
+        saved = self.store.get(self.task['id'])
+        self.assertEqual(saved['public']['state'], 'interrupted')
+        self.assertEqual(saved['public']['step_records'][0]['state'], 'interrupted')
+        self.assertTrue(saved['internal']['terminal_reconciled'])
+        self.assertNotIn('gpu_return', saved['internal'])
+        self.assertFalse((self.folder/'run/cpu-handoff.json').exists())
+        self.assertEqual(step_log.read_text(), 'kept log')
+        self.assertEqual(checkpoint.read_text(), 'kept checkpoint')
+        tasks, resources = Store.status_snapshot(self.store.root)
+        status = task_status(tasks, resources, self.task['id'])[0]
+        self.assertTrue(status['review_closed'])
+        self.assertEqual(status['gpu']['allocations'][0]['holds'][0]['state'], 'awaiting_receipt')
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM queue_audit WHERE action LIKE 'owner_close:%'").fetchone()[0], 1)
+        self.control.delete(self.task['id'], self.task['digest'])
+        self.assertNotIn(self.task['id'], [task['id'] for task in self.control.state()['tasks']])
+        self.assertIsNone(self.platform.select(self.following, [])[0])
+        self.idle_resource()
+        self.platform.resources['available']['telemetry']['gpus'][0]['uuid'] = 'GPU-separate'
+        self.platform.request.reset_mock()
+        self.service.tick()
+        self.assert_next_dispatched()
+        # Even an authentic late device return must leave the closed workflow idle.
+        returned_at = time.time()
+        atomic_json(self.folder/'run/gpu-return.json', {
+            'task': saved['id'], 'digest': saved['digest'], 'request': 'original', 'at': returned_at,
+            'approved_at': saved['internal']['approved_at'], 'gpu_uuids': [device], 'exit_code': 0,
+        })
+        atomic_json(self.platform.job_folder('original')/'compute-job/status.json',
+                    {'state': 'finished', 'at': returned_at, 'uid': os.getuid(), 'exit_code': 0})
+        with patch('gpuqueue.service.subprocess.Popen') as spawn:
+            self.service.tick()
+        spawn.assert_not_called()
+        saved = self.store.get(self.task['id'])
+        self.assertEqual(saved['internal']['gpu_return']['source'], 'executor')
+        self.assertEqual(saved['public']['state'], 'interrupted')
+        self.assertFalse((self.folder/'run/cpu-handoff.json').exists())
+
+    def test_fresh_runner_or_probe_keeps_stop_until_unreachable(self):
+        self.blocked(dispatch='submitted')
+        task = self.store.get(self.task['id'])
+        task['public']['state'] = 'execution_unknown'
+        task['internal'].update(job_uuid='compute-job', dispatched_at=time.time()-3600, runner_heartbeat_at=time.time())
+        self.store.save(task)
+        self.assertEqual(self.shown()['control_action']['action'], 'stop')
+        task['internal']['runner_heartbeat_at'] -= 180
+        self.store.save(task)
+        for current_resource in [
+            {'status': 'online', 'telemetry': {'at': time.time()}},
+            {'status': 'unknown', 'probe': {'at': time.time()}},
+        ]:
+            with self.subTest(resource=current_resource):
+                self.store.metadata('resources', {'original': current_resource})
+                self.assertEqual(self.shown()['control_action']['action'], 'stop')
+        for unavailable in [{'status': 'failed'}, {'status': 'closed'}, {'probe_timeout': {'at': time.time()}}]:
+            with self.subTest(resource=unavailable):
+                self.store.metadata('resources', {'original': unavailable})
+                self.assertEqual(self.shown()['control_action']['action'], 'close')
+        self.store.metadata('resources', {})
+        self.control.sync({'resources': [{'id': 'original', 'status': 'online'}]})
+        self.assertEqual(self.shown()['control_action']['action'], 'stop')
+        self.control.sync({'resources': [{'id': 'original', 'status': 'unknown', 'probe_timeout_at': 'fixture'}]})
+        self.assertEqual(self.shown()['control_action']['action'], 'close')
+
+    def test_stopping_window_allows_manual_close_and_history_cleanup(self):
+        self.blocked()
+        stop_at = terminal_time(self.stop()['stop_requested_at'], time.time())
+        self.service.tick()
+        stale = self.store.get(self.task['id'])
+        with patch('gpuqueue.control.time.time', return_value=stop_at+59):
+            self.assertNotIn('control_action', self.shown())
+        with patch('gpuqueue.control.time.time', return_value=stop_at+60):
+            action = self.shown()['control_action']
+            self.assertEqual(action['action'], 'close')
+            receipt = self.confirm_close(action)['receipt']
+        closed = self.shown()
+        self.assertEqual(closed['state'], 'stopped')
+        self.assertEqual(closed['stopped_at'], receipt['at'])
+        self.assertTrue(closed['review_closed'])
+        self.assertFalse(self.store.save(stale))
+        self.restart()
+        self.service.tick()
+        self.platform.submit_job.assert_not_called()
+        saved = self.store.get(self.task['id'])
+        self.assertEqual(saved['public']['state'], 'stopped')
+        self.assertNotIn('gpu_return', saved['internal'])
+        state = self.control.state()
+        self.control.cleanup([self.task['id']], state['revision'])
+        self.assertNotIn(self.task['id'], [task['id'] for task in self.control.state()['tasks']])
+
+    def test_blocked_can_close_with_an_unknown_dispatch_receipt(self):
+        self.blocked()
+        action = self.shown()['control_action']
+        self.assertEqual(action['action'], 'close')
+        self.confirm_close(action)
+        self.assertEqual(self.shown()['state'], 'interrupted')
+        self.assertEqual(self.store.get(self.task['id'])['internal']['dispatch'], 'unknown')
+        self.control.delete(self.task['id'], self.task['digest'])
+
+    def claim_without_dispatch(self):
+        state = self.control.start(self.task['id'], self.task['digest'])
+        self.control.claim(self.task['id'], self.task['digest'], state['revision'])
+        self.control.start(self.following['id'], self.following['digest'])
+        self.service.sync()
+        self.assertEqual(self.shown()['state'], 'blocked')
+        self.assertNotIn('request_uuid', self.store.get(self.task['id'])['internal'])
+
+    def test_close_before_dispatch_releases_queue_without_a_gpu_return(self):
+        self.claim_without_dispatch()
+        self.confirm_close(self.shown()['control_action'])
+        self.control.delete(self.task['id'], self.task['digest'])
+        self.restart()
+        closed = self.store.get(self.task['id'])
+        self.assertFalse(gpu_work_pending(closed))
+        self.assertNotIn('gpu_return', closed['internal'])
+        self.idle_resource()
+        self.service.tick()
+        self.assert_next_dispatched()
+        self.assertEqual(self.platform.submit_job.call_count, 1)
+
+    def test_close_recovers_marker_and_isolates_only_its_allocation(self):
+        self.claim_without_dispatch()
+        atomic_json(self.folder/'run/dispatch.json', {
+            'task': self.task['id'], 'digest': self.task['digest'], 'request': 'original', 'argv': self.argv,
+        })
+        self.confirm_close(self.shown()['control_action'])
+        closed = self.store.get(self.task['id'])
+        self.assertEqual(closed['internal']['request_uuid'], 'original')
+        self.assertEqual(closed['internal']['argv'], self.argv)
+        self.assertTrue(gpu_work_pending(closed))
+        self.assertNotIn('gpu_return', closed['internal'])
+        self.control.delete(self.task['id'], self.task['digest'])
+        self.restart()
+        self.idle_resource('original')
+        self.assertIsNone(self.platform.select(self.following, [])[0])
+        self.idle_resource()
+        self.service.tick()
+        self.assert_next_dispatched()
+
+    def test_dispatch_does_not_submit_after_owner_close_wins_snapshot_write(self):
+        self.control.start(self.task['id'], self.task['digest'])
+        self.service.sync()
+        task = self.store.get(self.task['id'])
+        save = self.store.save
+
+        def close_before_save(candidate):
+            blocked = self.store.get(self.task['id'])
+            blocked['public']['state'] = 'blocked'
+            save(blocked)
+            self.confirm_close(self.shown()['control_action'])
+            return save(candidate)
+
+        with patch.object(self.store, 'save', side_effect=close_before_save):
+            self.service.dispatch(task, ({'id': 'original'}, ['GPU-fixture']))
+        self.assertEqual(self.shown()['state'], 'interrupted')
+        self.assertEqual(self.store.get(self.task['id'])['internal']['request_uuid'], 'original')
+        self.platform.submit_job.assert_not_called()
+
+    def test_close_with_unbound_dispatch_isolates_only_earlier_requests(self):
+        self.claim_without_dispatch()
+        atomic_json(self.folder/'run/dispatch.json', {
+            'task': self.task['id'], 'digest': 'stale', 'request': 'other', 'argv': self.argv,
+        })
+        receipt = self.confirm_close(self.shown()['control_action'])['receipt']
+        closed = self.store.get(self.task['id'])
+        self.assertNotIn('request_uuid', closed['internal'])
+        self.assertTrue(gpu_work_pending(closed))
+        self.control.delete(self.task['id'], self.task['digest'])
+        self.restart()
+        self.idle_resource('earlier')
+        closed_at = terminal_time(receipt['at'], time.time())
+        self.platform.resources['earlier']['request_created_at'] = closed_at - 1
+        self.idle_resource('undated')
+        self.assertIsNone(self.platform.select(self.following, [])[0])
+        new_request = '33333333-3333-4333-8333-333333333333'
+        folder = self.root/'.local/state/markflow-gpu-requests'/new_request
+        self.platform.config['username'] = 'fixture-owner'
+        atomic_json(folder/'request.json', {
+            'fields': {'服务器用户名': 'fixture-owner', '资源类型': 'H卡离线', '卡数': 1},
+        })
+        atomic_json(folder/'state.json', {
+            'request': new_request, 'state': 'submitted', 'created_at': time.time(),
+        })
+        self.idle_resource(new_request)
+        self.platform.discover()
+        self.service.tick()
+        self.assertEqual(self.store.get(self.following['id'])['internal']['request_uuid'], new_request)
+        self.platform.submit_job.assert_called_once()
+        self.platform.request.assert_not_called()
+
+    def test_existing_close_receipt_projects_history_without_rewriting_the_failure(self):
+        self.blocked(dispatch='submitted')
+        task = self.store.get(self.task['id'])
+        task['public']['state'] = 'failed'
+        task['internal'].update(job_uuid='compute-job', terminal_reconciled=True)
+        self.store.save(task)
+        receipt = self.confirm_close(self.shown()['control_action'])['receipt']
+        self.assertEqual(self.shown()['state'], 'failed')
+        self.assertTrue(self.shown()['review_closed'])
+        self.assertEqual(self.shown()['review_closed_at'], receipt['at'])
+        self.assertNotIn('owner_closed', self.store.get(self.task['id'])['internal'])
+        state = self.control.state()
+        self.control.cleanup([self.task['id']], state['revision'])
+        self.assertNotIn(self.task['id'], [task['id'] for task in self.control.state()['tasks']])
 
     def test_missing_and_conflicting_receipts_keep_queue_and_delete_blocked(self):
         self.blocked()
