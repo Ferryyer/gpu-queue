@@ -62,7 +62,7 @@ class _GpuTasks extends ConsumerWidget {
     return ListenableBuilder(listenable: queue, builder: (context, _) {
       final connected = queue.hasSnapshot && queue.connected && ssh != null && !ssh.isClosed;
       final tasks = [...queue.tasks];
-      int priority(Map<String, dynamic> task) => QueuePresentation.attentionStates.contains(task['state']) ? 0
+      int priority(Map<String, dynamic> task) => QueuePresentation.needsAttention(task) ? 0
         : task['state'] == 'ready' ? 1 : QueuePresentation.runningStates.contains(task['state']) ? 2
         : QueuePresentation.waitingStates.contains(task['state']) ? 3 : 4;
       tasks.sort((a, b) {
@@ -95,7 +95,7 @@ class _GpuTasks extends ConsumerWidget {
                 final task = tasks[index];
                 return ListTile(dense: true, onTap: onOpen,
                   title: Text('${task['name'] ?? task['id'] ?? '未命名任务'}', maxLines: 2, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(QueuePresentation.taskStatus(task['state'])),
+                  subtitle: Text(QueuePresentation.taskLabel(task)),
                   trailing: const Icon(Icons.chevron_right, size: 18));
               })),
         Align(alignment: Alignment.centerRight, child: TextButton(onPressed: onOpen, child: const Text('查看全部任务 →'))),

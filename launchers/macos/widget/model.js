@@ -18,7 +18,7 @@ var GPUQWidget = (function () {
                 result.running++;
             } else if (queued.indexOf(t.state) >= 0) result.queued++;
             else if (t.state === 'ready') result.ready++;
-            else if (['failed', 'blocked', 'interrupted', 'execution_unknown'].indexOf(t.state) >= 0) result.attention++;
+            else if (t.review_closed !== true && ['failed', 'blocked', 'interrupted', 'execution_unknown'].indexOf(t.state) >= 0) result.attention++;
         });
         return result;
     }

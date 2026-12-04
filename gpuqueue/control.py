@@ -6,7 +6,7 @@ import pwd
 import time
 
 from .core import Store, canonical, now, atomic_json, read_json, TERMINAL
-from .resources import terminal_time
+from .resources import recover_closed_dispatch, terminal_time
 from .task_status import STATE_PHASES, archived_progress, display_time
 
 LIVE = {'ready', 'queued', 'waiting_gpu', 'checking_resources'}
@@ -578,8 +578,7 @@ class Control:
             ensure_stop_marker(self.store, task_id, digest, receipt['at'])
         return {**self.state(), 'receipt': receipt}
 
-    @staticmethod
-    def _settle_owner_close(db, receipt):
+    def _settle_owner_close(self, db, receipt):
         task_id, at = receipt['task'], receipt['at']
         row = db.execute('SELECT public,internal FROM tasks WHERE id=?', (task_id,)).fetchone()
         public, internal = json.loads(row['public']), json.loads(row['internal'])
@@ -593,6 +592,8 @@ class Control:
         internal.update(terminal_reconciled=True, owner_closed={
             'at': at, 'token': receipt['token'], 'actor': receipt['actor'], 'from_state': receipt['state'],
         })
+        recover_closed_dispatch(self.store.root, {
+            'id': task_id, 'digest': receipt['digest'], 'public': public, 'internal': internal})
         db.execute('UPDATE tasks SET public=?,internal=? WHERE id=?', (canonical(public), canonical(internal), task_id))
 
     def confirm_stop(self, task_id, digest, *, stop_at=None, evidence=None):

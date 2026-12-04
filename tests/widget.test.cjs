@@ -65,6 +65,14 @@ test('uncertain execution is shown as needing attention rather than completed or
  assert.deepEqual(Model.counts([{name:'uncertain',state:'execution_unknown'},{state:'completed'}]),{running:0,queued:0,ready:0,attention:1,current:'暂无正在运行的任务'});
 });
 
+test('closed reviews are excluded from widget attention counts',()=>{
+ assert.equal(Model.counts([
+  {state:'interrupted',review_closed:true},
+  {state:'failed',review_closed:true},
+  {state:'interrupted',review_closed:false},
+ ]).attention,1);
+});
+
 test('widget mode defaults safely and creates only local mode links',()=>{
  assert.equal(Model.interactionMode('auto'),'auto');
  for(const value of [undefined,'edit','start','auto\n'])assert.equal(Model.interactionMode(value),'edit');

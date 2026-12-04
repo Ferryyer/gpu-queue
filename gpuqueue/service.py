@@ -10,7 +10,10 @@ import time
 from .core import Store, HOME, DEFAULT_ROOT, SITE_URL, TERMINAL, atomic_json, read_json, canonical, document_digest, now
 from .platform import Markflow, PlatformError
 from .feishu import FeishuAuthError
-from .resources import allocation_closure, gpu_work_pending, published_resources, terminal_time
+from .resources import (
+    allocation_closure, gpu_work_pending, original_dispatch, published_resources,
+    recover_closed_dispatch, terminal_time,
+)
 from .runner import verify_handoff_outputs
 from .task_status import display_time, execution_progress
 
@@ -160,32 +163,11 @@ class Service:
             return self.store.save(task)
         return True
 
-    def original_dispatch(self, task):
-        """Recover only the version-bound original allocation and command."""
-        internal = task['internal']
-        request, argv = internal.get('request_uuid'), internal.get('argv')
-        marker = read_json(self.store.root/'tasks'/task['id']/'run/dispatch.json', {})
-        if not isinstance(marker, dict):
-            return None, None
-        if marker:
-            # request_uuid is also saved while applying for a GPU. Until a
-            # dispatch identity is persisted, the version-bound marker records
-            # the allocation actually selected (which can be a reused GPU).
-            dispatched = (argv or internal.get('job_uuid') or internal.get('dispatched_at') or
-                          internal.get('dispatch') in {'submitting', 'submitted'})
-            if (marker.get('task') != task['id'] or marker.get('digest') != task['digest'] or
-                    dispatched and request and marker.get('request') != request or
-                    marker.get('job') and internal.get('job_uuid') and marker['job'] != internal['job_uuid'] or
-                    argv and marker.get('argv') != argv):
-                return None, None
-            request, argv = marker.get('request'), argv or marker.get('argv')
-        return request, argv
-
     def execution_identity(self, task, request, job):
         if not request or not job:
             return None
         try:
-            original, expected = self.original_dispatch(task)
+            original, expected = original_dispatch(self.store.root, task)
             if original != request:
                 return None
             spec_path = self.platform.job_folder(request)/(job+'.json')
@@ -332,7 +314,7 @@ class Service:
         if (confirmed or internal.get('dispatch') in ['submitting', 'unknown']) and not job_id:
             matches = []
             try:
-                request_id, expected = self.original_dispatch(task)
+                request_id, expected = original_dispatch(self.store.root, task)
                 if request_id and not confirmed:
                     internal['request_uuid'] = request_id
                 if request_id and expected:
@@ -522,6 +504,12 @@ class Service:
 
     def reconcile_gpu(self, task):
         internal, public = task['internal'], task['public']
+        owner_closed = internal.get('owner_closed')
+        if (owner_closed and not internal.get('gpu_return')
+                and (not internal.get('request_uuid') or owner_closed.get('dispatch_unverified'))):
+            previous = deepcopy(task)
+            recover_closed_dispatch(self.store.root, task)
+            self.save_if_changed(task, previous)
         request, job = internal.get('request_uuid'), internal.get('job_uuid')
         if (not job or not request or not internal.get('approved_at')
                 or internal.get('gpu_return', {}).get('source') in {'executor', 'stop'}):
@@ -650,7 +638,7 @@ class Service:
         folder = self.store.root/'tasks'/task['id']
         request, job = internal.get('request_uuid'), internal.get('job_uuid')
         try:
-            original_request, original_argv = self.original_dispatch(task)
+            original_request, original_argv = original_dispatch(self.store.root, task)
         except (OSError, ValueError, TypeError):
             original_request, original_argv = None, None
         try:
@@ -859,7 +847,8 @@ class Service:
                               request_uuid=resource['id'], phase_updated_at=now())
         atomic_json(folder/'run/approval.json', {'digest': task['digest'], 'approved_at': internal['approved_at'], 'gpu_uuids': devices})
         atomic_json(folder/'run/dispatch.json', {'task':task['id'],'digest':task['digest'],'request':resource['id'],'argv':argv})
-        self.store.save(task)
+        if not self.store.save(task):
+            return
         # A crash after the command writes a job is reconciled by exact argv.
         try:
             job = self.platform.submit_job(resource['id'], argv, task['doc']['project'])
