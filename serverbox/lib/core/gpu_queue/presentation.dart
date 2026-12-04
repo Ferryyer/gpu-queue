@@ -15,7 +15,6 @@ enum QueueTaskAction {
   latest('查看最新版本'),
   copySummary('复制任务摘要'),
   results('查看结果文件'),
-  directory('打开工作目录'),
   deleteRecord('删除历史记录');
 
   const QueueTaskAction(this.label);
@@ -108,6 +107,51 @@ abstract final class QueuePresentation {
         '${memory != null && memory > 0 ? ' / ${_decimal(memory)} GB' : ' · 显存未指定'}';
   }
 
+  static Map<String, String> resourceSpecs(Map<String, dynamic> task) {
+    final resources = task['resources'] is Map
+        ? task['resources'] as Map
+        : const {};
+    final estimate = _number(resources['estimated_hours']);
+    final limit = _number(task['runtime_limit_seconds']);
+    return {
+      '资源类型': _text(resources['type']) ?? '未提供',
+      'GPU 数量': _requirement(resources['gpus'], '张'),
+      '单卡显存': _requirement(resources['memory_gb'] ?? task['memory'], 'GB'),
+      if (estimate != null && estimate > 0)
+        '预计时长': estimate < 1
+            ? _requirement((estimate * 60).round(), '分钟')
+            : _requirement(estimate, '小时'),
+      if (limit != null && limit > 0)
+        '硬时限': limit % 60 == 0
+            ? _requirement(limit / 60, '分钟')
+            : _requirement(limit, '秒'),
+    };
+  }
+
+  static String shortTaskId(String id) =>
+      id.length > 11 ? '${id.substring(0, 11)}…' : id;
+
+  static String? assignedInstance(Map<String, dynamic> task) {
+    final execution = task['execution'];
+    if (execution is Map && _text(execution['instance_id']) != null) {
+      return QueueTarget.instance(task);
+    }
+    // A pending request UUID alone does not identify an allocated instance.
+    if (const {'starting', 'running'}.contains(task['state']) ||
+        _text(task['job_uuid']) != null ||
+        QueueTarget.directory(task) != null) {
+      return QueueTarget.instance(task);
+    }
+    return null;
+  }
+
+  static String overviewEvent(Object? line) => switch (line) {
+    '代码和配置已固定版本' => '代码和配置已保存',
+    '代码快照已校验' => '代码文件已检查',
+    '草稿已撤回，原快照已保留' => '已手动撤回，未占用 GPU',
+    _ => '$line',
+  };
+
   static String version(Map<String, dynamic> task) {
     final value = task['version'] ?? task['digest'];
     return value is String && value.trim().isNotEmpty ? value : '未提供';
@@ -195,7 +239,7 @@ abstract final class QueuePresentation {
   static String nextAction(Map<String, dynamic> task) => reviewClosed(task)
       ? '核查依据见事件。可以查看任务日志和已有产物。'
       : switch (task['state']) {
-    'ready' => '检查资源需求和固定版本后，点击开始。准备完成的任务不会占用 GPU。',
+    'ready' => '核对资源需求后，点击开始。',
     'queued' => '已收到启动授权，等待调度。无需重复提交。',
     'waiting_gpu' => '正在等待满足资源条件，具体原因见任务阶段。请核对申请回执、显存与已有任务；回执不明时不要重复申请。',
     'checking_resources' => '正在检查已有 GPU 的可用性。查询超时不代表实例已释放。',
@@ -204,8 +248,8 @@ abstract final class QueuePresentation {
     'stopping' => '停止请求已记录，等待执行端确认。停止任务不等于释放 GPU。',
     'completed' => '流程已完成，可查看结果。GPU 是否释放以平台回执为准。',
     'failed' || 'interrupted' => '查看失败步骤与日志，修复后提交新版本，再手动开始。',
-    'superseded' => '原快照已保留。请查看最新版本。',
-    'withdrawn' => '草稿已撤回，原快照已保留。',
+    'superseded' => '此任务已被新版本替代。',
+    'withdrawn' => '已手动撤回，未占用 GPU。',
     'blocked' || 'execution_unknown' => '先核对申请和执行端状态，避免重复申请或重复运行。',
     'stopped' || 'cancelled' => '这一版已结束；如需再运行，请提交新版本。已有产物保留。',
     _ => '服务返回了尚未识别的状态，请在连接诊断中核对版本并联系维护者。',
@@ -405,7 +449,7 @@ abstract final class QueuePresentation {
       case 'superseded':
         final successor = latest != task['id'] ? latest : null;
         return QueueTaskActionCardData(
-          conclusion: state == 'withdrawn' ? '草稿已撤回，未占用 GPU。' : '草稿已被新版本替代。',
+          conclusion: nextAction(task),
           primary: successor == null ? null : QueueTaskAction.latest,
           versionId: successor,
           secondary: [summary],
@@ -416,7 +460,7 @@ abstract final class QueuePresentation {
           conclusion: '全部步骤已完成。',
           detail: elapsed == null ? '总耗时未提供' : '总耗时 $elapsed',
           primary: QueueTaskAction.results,
-          secondary: [QueueTaskAction.directory, QueueTaskAction.deleteRecord],
+          secondary: [QueueTaskAction.deleteRecord],
         );
       default:
         return QueueTaskActionCardData(

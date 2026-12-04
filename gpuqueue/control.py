@@ -232,6 +232,8 @@ class Control:
             task_id = record['id']
             task = dict(record['public'])
             internal = record['internal']
+            if record.get('runtime_limit_seconds') is not None:
+                task['runtime_limit_seconds'] = record['runtime_limit_seconds']
             replacement = internal.get('timeout_replacement')
             if replacement:
                 replacements[task_id] = replacement
@@ -317,8 +319,10 @@ class Control:
 
     def _state(self, db, *, include_deleted=False, browser=False):
         visible = '' if include_deleted else ' WHERE NOT EXISTS (SELECT 1 FROM task_deletions WHERE task_deletions.id=tasks.id)'
-        rows = db.execute('SELECT id,digest,public,internal FROM tasks'+visible+' ORDER BY rowid')
-        snapshots = (Store.decode(row, include_doc=False) for row in rows)
+        rows = db.execute("SELECT id,digest,public,internal,json_extract(doc, '$.runtime_limit_seconds') "
+                          'AS runtime_limit_seconds FROM tasks'+visible+' ORDER BY rowid')
+        snapshots = (Store.decode(row, include_doc=False) |
+                     {'runtime_limit_seconds': row['runtime_limit_seconds']} for row in rows)
         heartbeat = self.read_heartbeat(db)
         tasks = self.task_views(db, snapshots, heartbeat=heartbeat, browser=browser)
         tasks.sort(key=lambda task: task['position'])

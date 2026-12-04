@@ -82,6 +82,9 @@ class ShortTaskTests(unittest.TestCase):
         status, = self.queue_cli('status', task_id)
         self.assertEqual(status['state'], 'ready')
         self.assertIsNone(status['approved_at'])
+        (detail,) = self.control.state()['tasks']
+        self.assertEqual(detail['runtime_limit_seconds'], 17 * 60)
+        self.assertNotIn('doc', detail)
         platform = Mock(resources={})
         Service({}, self.store, platform).tick()
         platform.select.assert_not_called()
