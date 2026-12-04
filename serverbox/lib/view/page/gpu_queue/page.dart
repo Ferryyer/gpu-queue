@@ -653,7 +653,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                 ),
               SizedBox(
                 height: 2,
-                child: queue.loading
+                child: queue.loading && !connected
                     ? const LinearProgressIndicator(minHeight: 2)
                     : null,
               ),
