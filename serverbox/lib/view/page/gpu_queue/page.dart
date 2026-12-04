@@ -991,13 +991,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     bool wide,
   ) {
     setState(() {
-      if (_selected != task['id']) {
-        _detailTab = task['state'] == 'failed'
-            ? 1
-            : task['state'] == 'completed'
-            ? 2
-            : 0;
-      }
+      if (_selected != task['id']) _detailTab = 0;
       _selected = task['id'];
     });
     if (!wide) {
@@ -1028,9 +1022,21 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         .where((r) => r['id'] == QueueTarget.instance(task))
         .firstOrNull;
     final enabled = queue.connected && !queue.acting && !queue.loading;
-    final retiredDraft = QueuePresentation.retiredDraftStates.contains(task['state']);
+    final state = task['state'];
+    final retiredDraft = QueuePresentation.retiredDraftStates.contains(state);
+    final pending = queue.tasks.where(_reorderable).toList();
+    final queueIndex = pending.indexWhere((t) => t['id'] == task['id']);
+    final card = QueuePresentation.taskActionCard(
+      task,
+      auto: queue.auto,
+      connected: queue.connected,
+      queueRank: queueIndex < 0 ? null : queueIndex + 1,
+    );
     final previous = task['previous_task_id'];
     final latest = task['latest_task_id'];
+    final successor = queue.tasks
+        .where((t) => t['id'] == card.versionId)
+        .firstOrNull;
     Widget versionLink(String label, Object id) {
       final linked = queue.tasks.where((t) => t['id'] == id).firstOrNull;
       final text = '$label · $id';
@@ -1040,11 +1046,11 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         child: Text(text),
       );
     }
+
     final control = task['control_action'];
-    final controlLabel = control is Map
-        ? (control['action'] == 'withdraw' && control['state'] == 'ready'
-            ? '撤回草稿'
-            : QueuePresentation.controlLabels[control['action']])
+    final capabilities = queue.snapshot['capabilities'];
+    VoidCallback? confirm(String label) => enabled && control is Map
+        ? () => _confirmControl(queue, task, control, label)
         : null;
     final receipts = (task['control_receipts'] as List? ?? []).whereType<Map>();
     final steps = (task['step_records'] as List? ?? [])
@@ -1055,14 +1061,28 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
       padding: const EdgeInsets.all(24),
       children: children,
     );
+    void selectTab(int tab, StateSetter updateDetail) {
+      setState(() => _detailTab = tab);
+      updateDetail(() {});
+    }
+
+    final openDirectory = target == null || directory == null
+        ? null
+        : () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => SftpPage(
+                args: SftpPageArgs(spi: target, initPath: directory),
+              ),
+            ),
+          );
+    final openSuccessor = successor == null
+        ? null
+        : () => _openTask(successor, service, queue, servers, !mobile);
     return StatefulBuilder(
       builder: (context, updateDetail) => QueueDetailPane(
         task: task,
         tab: _detailTab,
-        onTab: (tab) {
-          setState(() => _detailTab = tab);
-          updateDetail(() {});
-        },
+        onTab: (tab) => selectTab(tab, updateDetail),
         onClose: () {
           if (mobile) {
             Navigator.pop(context);
@@ -1074,76 +1094,88 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
           index: _detailTab,
           children: [
             page('overview', [
+              QueueTaskActionCard(
+                data: card,
+                actions: {
+                  QueueTaskAction.start: enabled && !queue.auto
+                      ? () => _start(queue, task)
+                      : null,
+                  QueueTaskAction.editMode: () => queue.setAuto(false),
+                  QueueTaskAction.withdrawDraft: confirm(
+                    QueueTaskAction.withdrawDraft.label,
+                  ),
+                  QueueTaskAction.removeFromQueue: confirm(
+                    QueueTaskAction.removeFromQueue.label,
+                  ),
+                  QueueTaskAction.moveUp:
+                      enabled && !queue.auto && queueIndex > 0
+                      ? () => _move(queue, task, -1)
+                      : null,
+                  QueueTaskAction.moveDown:
+                      enabled &&
+                          !queue.auto &&
+                          queueIndex >= 0 &&
+                          queueIndex < pending.length - 1
+                      ? () => _move(queue, task, 1)
+                      : null,
+                  QueueTaskAction.logs: () => selectTab(1, updateDetail),
+                  QueueTaskAction.stop: confirm(QueueTaskAction.stop.label),
+                  QueueTaskAction.close: confirm(
+                    QueuePresentation.controlLabels['close']!,
+                  ),
+                  QueueTaskAction.latestReady: openSuccessor,
+                  QueueTaskAction.latest: openSuccessor,
+                  QueueTaskAction.copyError: () async {
+                    final handoff = QueuePresentation.handoff(task);
+                    final reason = card.reason;
+                    await Clipboard.setData(
+                      ClipboardData(
+                        text: reason == null
+                            ? handoff
+                            : '$handoff\n\n报错：$reason',
+                      ),
+                    );
+                    _message('已复制报错与任务摘要');
+                  },
+                  QueueTaskAction.copySummary: () async {
+                    await Clipboard.setData(
+                      ClipboardData(text: QueuePresentation.taskSummary(task)),
+                    );
+                    _message('已复制任务摘要');
+                  },
+                  QueueTaskAction.results: () => selectTab(2, updateDetail),
+                  QueueTaskAction.directory: openDirectory,
+                  QueueTaskAction.deleteRecord:
+                      enabled &&
+                          !_deleting &&
+                          capabilities is Map &&
+                          capabilities['task_delete'] == true
+                      ? () => _deleteRecord(queue, task)
+                      : null,
+                },
+              ),
+              const SizedBox(height: 16),
               SelectableText(
-                '${task['name']}\n任务 ID：${task['id']}\n授权：${task['approved_at'] ?? (retiredDraft ? '未授权' : '等待点击开始')}\n${task['description'] ?? ''}',
+                '任务 ID：${task['id']}\n授权：${task['approved_at'] ?? (state == 'ready' ? '等待点击开始' : '未记录授权')}\n${task['description'] ?? ''}',
                 style: const TextStyle(fontSize: 12),
               ),
-              const SizedBox(height: 12),
-              Text(QueuePresentation.nextAction(task)),
-              if (latest != null)
+              if (previous != null || latest != null && latest != task['id'] && latest != card.versionId)
                 Wrap(
                   spacing: 8,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     if (previous != null)
                       versionLink(task['version_relation'] == 'retry' ? '原失败任务' : '上一版本', previous),
-                    versionLink(task['latest_ready_id'] != null ? '最新可启动版本' : '最新版本', latest),
+                    if (latest != null && latest != task['id'] && latest != card.versionId)
+                      versionLink('最新版本', latest),
                   ],
                 ),
-              TextButton.icon(
-                onPressed: () { Clipboard.setData(ClipboardData(text: QueuePresentation.handoff(task))); _message('已复制任务诊断摘要；不包含日志与文件路径'); },
-                icon: const Icon(Icons.copy_outlined), label: const Text('复制给 Agent 排查'),
-              ),
               const SizedBox(height: 16),
               Text('申请资源需求', style: Theme.of(context).textTheme.titleMedium),
               SelectableText(QueuePresentation.requirements(task)),
               SelectableText('固定版本：${QueuePresentation.version(task)}'),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  if (task['state'] == 'ready')
-                    FilledButton(
-                      onPressed: enabled && !queue.auto
-                          ? () => _start(queue, task)
-                          : null,
-                      child: const Text('开始这一版任务'),
-                    ),
-                  if (control is Map && controlLabel != null)
-                    OutlinedButton(
-                      onPressed: enabled
-                          ? () => _confirmControl(queue, task, control, controlLabel)
-                          : null,
-                      child: Text(controlLabel),
-                    ),
-                  if (_reorderable(task)) ...[
-                    IconButton(
-                      tooltip: '队列向前移动',
-                      onPressed: enabled && !queue.auto
-                          ? () => _move(queue, task, -1)
-                          : null,
-                      icon: const Icon(Icons.arrow_upward),
-                    ),
-                    IconButton(
-                      tooltip: '队列向后移动',
-                      onPressed: enabled && !queue.auto
-                          ? () => _move(queue, task, 1)
-                          : null,
-                      icon: const Icon(Icons.arrow_downward),
-                    ),
-                  ],
-                ],
-              ),
-              if (task['failureReason'] != null)
-                SelectableText(
-                  '${task['failureReason']}',
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
-                ),
-              if (task['phase'] != null && !_ended.contains(task['state']))
-                Text('${task['phase']}'),
-              if (queue.snapshot['capabilities']?['task_control_receipts'] != true &&
-                  !_ended.contains(task['state']) && !retiredDraft)
+              if ((capabilities is! Map || capabilities['task_control_receipts'] != true) &&
+                  !_ended.contains(state) && !retiredDraft)
                 const Text('撤单与停止确认需要更新个人任务服务。'),
               const Divider(height: 32),
               SelectableText(
@@ -1188,21 +1220,11 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                           ),
                     child: const Text('SSH 终端'),
                   ),
-                  OutlinedButton(
-                    onPressed: target == null || directory == null
-                        ? null
-                        : () => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => SftpPage(
-                                args: SftpPageArgs(
-                                  spi: target,
-                                  initPath: directory,
-                                ),
-                              ),
-                            ),
-                          ),
-                    child: const Text('工作目录 / SFTP'),
-                  ),
+                  if (state != 'completed')
+                    OutlinedButton(
+                      onPressed: openDirectory,
+                      child: const Text('工作目录 / SFTP'),
+                    ),
                 ],
               ),
               if (resource != null)

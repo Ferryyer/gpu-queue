@@ -1,5 +1,45 @@
 import 'package:server_box/core/gpu_queue/protocol.dart';
 
+enum QueueTaskAction {
+  start('开始运行'),
+  editMode('切回编辑模式'),
+  withdrawDraft('撤回草稿'),
+  removeFromQueue('移出队列'),
+  moveUp('队列向前移动'),
+  moveDown('队列向后移动'),
+  logs('查看实时日志'),
+  stop('停止任务'),
+  latestReady('前往最新待启动版本'),
+  close('确认异常结案'),
+  copyError('复制报错给 Agent 排查'),
+  latest('查看最新版本'),
+  copySummary('复制任务摘要'),
+  results('查看结果文件'),
+  directory('打开工作目录'),
+  deleteRecord('删除历史记录');
+
+  const QueueTaskAction(this.label);
+  final String label;
+}
+
+class QueueTaskActionCardData {
+  const QueueTaskActionCardData({
+    required this.conclusion,
+    this.detail,
+    this.reason,
+    this.primary,
+    this.secondary = const [],
+    this.versionId,
+    this.progress = const [],
+  });
+
+  final String conclusion;
+  final String? detail, reason, versionId;
+  final QueueTaskAction? primary;
+  final List<QueueTaskAction> secondary;
+  final List<({String label, double? fraction})> progress;
+}
+
 /// Human-readable queue data. Missing values stay missing, and historical GPU
 /// readings never become live metrics merely because an SSH session is open.
 abstract final class QueuePresentation {
@@ -107,10 +147,17 @@ abstract final class QueuePresentation {
   static String taskUpdated(Map<String, dynamic> task) {
     final at = taskTime(task['updated_at']) ?? taskSortTime(task);
     if (at == null) return '时间未提供';
-    final label = taskTime(task['updated_at']) != null ? '更新'
-        : at == taskTime(task['created_at']) ? '提交' : '活动';
+    final label = taskTime(task['updated_at']) != null
+        ? '更新'
+        : at == taskTime(task['created_at'])
+        ? '提交'
+        : '活动';
+    return '$label ${_taskTimestamp(at)}';
+  }
+
+  static String _taskTimestamp(DateTime at) {
     String two(int value) => value.toString().padLeft(2, '0');
-    return '$label ${at.year}-${two(at.month)}-${two(at.day)} '
+    return '${at.year}-${two(at.month)}-${two(at.day)} '
         '${two(at.hour)}:${two(at.minute)}:${two(at.second)} UTC';
   }
 
@@ -119,7 +166,15 @@ abstract final class QueuePresentation {
   static const runningStates = {'running', 'starting', 'stopping'};
   static const retiredDraftStates = {'superseded', 'withdrawn'};
 
-  static bool reviewClosed(Map<String, dynamic> task) => task['review_closed'] == true;
+  static bool reviewClosed(Map<String, dynamic> task) {
+    final receipts = task['control_receipts'];
+    return task['review_closed'] == true ||
+        receipts is List &&
+            receipts.any(
+              (receipt) =>
+                  receipt is Map && receipt['outcome'] == 'review_closed',
+            );
+  }
   static bool needsAttention(Map<String, dynamic> task) =>
       !reviewClosed(task) && attentionStates.contains(task['state']);
   static bool canCleanup(Map<String, dynamic> task) =>
@@ -184,6 +239,208 @@ abstract final class QueuePresentation {
         'execution_unknown': '执行状态待核查',
       }[state] ??
       (state == null ? '等待执行' : '状态待核查');
+
+  static String taskSummary(Map<String, dynamic> task) =>
+      'Inspire Queue 任务 ${task['id']}（版本 ${version(task)}）\n'
+      '状态：${taskLabel(task)}\n'
+      '资源：${compactRequirements(task)}\n'
+      '${taskUpdated(task)}';
+
+  static QueueTaskActionCardData taskActionCard(
+    Map<String, dynamic> task, {
+    bool auto = false,
+    bool connected = true,
+    int? queueRank,
+  }) {
+    final state = task['state'];
+    final control = task['control_action'];
+    final action = control is Map ? control['action'] : null;
+    final phase = _text(task['phase']);
+    final latest = _text(task['latest_task_id']);
+    final latestReady = _text(task['latest_ready_id']);
+    const summary = QueueTaskAction.copySummary;
+    if (reviewClosed(task)) {
+      final successor = latestReady != task['id'] ? latestReady : null;
+      return QueueTaskActionCardData(
+        conclusion: '异常已结案，原任务和产物已保留。',
+        detail: nextAction(task),
+        primary: successor == null ? null : QueueTaskAction.latestReady,
+        versionId: successor,
+        secondary: [QueueTaskAction.logs, summary],
+      );
+    }
+    switch (state) {
+      case 'ready':
+        return QueueTaskActionCardData(
+          conclusion: '准备就绪，点击开始后将复用或申请所需 GPU。',
+          detail: auto ? '当前正在自动监看。切回编辑模式后可手动开始。' : null,
+          primary: auto ? null : QueueTaskAction.start,
+          secondary: [
+            if (auto) QueueTaskAction.editMode,
+            if (action == 'withdraw') QueueTaskAction.withdrawDraft,
+          ],
+        );
+      case 'queued':
+      case 'waiting_gpu':
+      case 'checking_resources':
+      case 'dispatching':
+        final waiting = switch (state) {
+          'waiting_gpu' => '正在等待满足要求的 GPU 资源。',
+          'checking_resources' => '正在探测已有 GPU 并核对可用资源。',
+          'dispatching' => '正在核对计算投放回执。',
+          _ => '已获启动授权，正在等待调度。',
+        };
+        return QueueTaskActionCardData(
+          conclusion: state == 'queued' && queueRank != null
+              ? '当前排在第 $queueRank 位，等待调度。'
+              : phase ?? waiting,
+          detail: state == 'queued' && queueRank != null && phase != '等待执行'
+              ? phase
+              : null,
+          secondary: [
+            if (action == 'withdraw') QueueTaskAction.removeFromQueue,
+            if (action == 'stop') QueueTaskAction.stop,
+            if (queueRank != null) ...[
+              QueueTaskAction.moveUp,
+              QueueTaskAction.moveDown,
+            ],
+          ],
+        );
+      case 'starting':
+      case 'running':
+      case 'stopping':
+        final progress = task['progress'] is Map
+            ? task['progress'] as Map
+            : const {};
+        final names = task['steps'] is List ? task['steps'] as List : const [];
+        final records = task['step_records'] is List
+            ? task['step_records'] as List
+            : const [];
+        final running = records.indexWhere(
+          (record) => record is Map && record['state'] == 'running',
+        );
+        final stepIndex = running >= 0
+            ? running
+            : task['stage'] ?? progress['step_index'];
+        final name =
+            stepIndex is int && stepIndex >= 0 && stepIndex < names.length
+            ? _text(names[stepIndex])
+            : null;
+        final counters =
+            progress['source'] == 'training_log' &&
+                (stepIndex == null || progress['step_index'] == stepIndex)
+            ? [
+                _taskProgress(
+                  progress['epoch'],
+                  progress['total_epochs'],
+                  'Epoch',
+                ),
+                _taskProgress(
+                  progress['step'],
+                  progress['total_steps'],
+                  'Step',
+                ),
+              ].nonNulls.toList()
+            : const <({String label, double? fraction})>[];
+        final times = [
+          taskTime(progress['updated_at']),
+          taskTime(task['phase_updated_at']),
+          taskSortTime(task),
+        ].nonNulls.toList()..sort();
+        final updated = times.lastOrNull;
+        return QueueTaskActionCardData(
+          conclusion: switch (state) {
+            'starting' => phase ?? '执行端正在核验环境并启动任务。',
+            'stopping' => phase ?? '已请求停止，正在等待执行端确认。',
+            _ => name == null ? phase ?? '任务正在运行。' : '正在执行：$name',
+          },
+          detail: [
+            if (state == 'starting' && name != null) '下一步骤：$name',
+            if (state == 'running' && name != null && phase != null &&
+                phase != '正在执行任务步骤')
+              phase,
+            if (!connected) '连接中断，显示上次快照。',
+            if (updated != null) '最近更新 ${_taskTimestamp(updated)}',
+          ].join('\n'),
+          progress: counters,
+          primary: QueueTaskAction.logs,
+          secondary: [
+            if (action == 'stop') QueueTaskAction.stop,
+            if (action == 'close') QueueTaskAction.close,
+          ],
+        );
+      case 'failed':
+      case 'interrupted':
+      case 'execution_unknown':
+      case 'blocked':
+        final unresolved =
+            state == 'execution_unknown' ||
+            state == 'blocked' ||
+            action == 'stop';
+        final successor = latestReady != task['id'] ? latestReady : null;
+        return QueueTaskActionCardData(
+          conclusion: switch (state) {
+            'failed' => '任务执行失败，后续步骤已停止。',
+            'interrupted' => '任务执行已中断。',
+            _ => '执行回执待核查。',
+          },
+          reason: _text(task['failureReason']) ?? phase,
+          detail: unresolved
+              ? '原执行可能仍占用 GPU，后续任务可能需要等待资源。'
+              : '这一版不会自动重跑，后续任务按队列调度。',
+          primary: successor != null
+              ? QueueTaskAction.latestReady
+              : action == 'close'
+              ? QueueTaskAction.close
+              : null,
+          versionId: successor,
+          secondary: [
+            QueueTaskAction.copyError,
+            if (action == 'close' && successor != null)
+              QueueTaskAction.close,
+            if (action == 'stop') QueueTaskAction.stop,
+          ],
+        );
+      case 'withdrawn':
+      case 'superseded':
+        final successor = latest != task['id'] ? latest : null;
+        return QueueTaskActionCardData(
+          conclusion: state == 'withdrawn' ? '草稿已撤回，未占用 GPU。' : '草稿已被新版本替代。',
+          primary: successor == null ? null : QueueTaskAction.latest,
+          versionId: successor,
+          secondary: [summary],
+        );
+      case 'completed':
+        final elapsed = _text(task['elapsed']);
+        return QueueTaskActionCardData(
+          conclusion: '全部步骤已完成。',
+          detail: elapsed == null ? '总耗时未提供' : '总耗时 $elapsed',
+          primary: QueueTaskAction.results,
+          secondary: [QueueTaskAction.directory, QueueTaskAction.deleteRecord],
+        );
+      default:
+        return QueueTaskActionCardData(
+          conclusion: nextAction(task),
+          secondary: [if (action == 'close') QueueTaskAction.close, summary],
+        );
+    }
+  }
+
+  static String? _text(Object? value) =>
+      value is String && value.trim().isNotEmpty ? value.trim() : null;
+
+  static ({String label, double? fraction})? _taskProgress(
+    Object? value,
+    Object? total,
+    String label,
+  ) {
+    final current = _number(value), count = _number(total);
+    if (current == null) return null;
+    if (count == null || count == 0 || current > count) {
+      return (label: '$label $current', fraction: null);
+    }
+    return (label: '$label $current / $count', fraction: current / count);
+  }
 
   static DateTime? sampleTime(Map<String, dynamic> resource) {
     final at = _number(resource['telemetry']?['at']);
