@@ -412,7 +412,7 @@ void main() {
               control: null,
               next: null,
               primary: '查看结果文件',
-              secondary: '打开工作目录',
+              secondary: '删除历史记录',
               icon: Icons.check_circle_outline,
             ),
           ];
@@ -506,6 +506,195 @@ void main() {
         }
         if (entry.state == 'withdrawn' || entry.state == 'superseded') {
           expect(find.textContaining('Agent'), findsNothing);
+        }
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
+
+  testWidgets('overview uses one title and only offers valid version links', (
+    tester,
+  ) async {
+    const id = 'GQ-0123456789abcdef';
+    const previousId = 'GQ-fedcba9876543210';
+    const latestId = 'GQ-1122334455667788';
+    const title = '示例训练任务';
+    String? copied, opened;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+
+    for (final state in [
+      'withdrawn',
+      'superseded',
+      'cancelled',
+      'ready',
+      'queued',
+      'waiting_gpu',
+    ]) {
+      final record = <String, dynamic>{
+        'id': id,
+        'name': title,
+        'description': title,
+        'state': state,
+        'latest_task_id': id,
+        'previous_task_id': previousId,
+        'request_uuid': 'request-fixture',
+        'resources': {
+          'type': 'GPU',
+          'gpus': 2,
+          'memory_gb': 24,
+          'estimated_hours': 0.25,
+        },
+        'runtime_limit_seconds': 1200,
+      };
+      await show(
+        tester,
+        QueueDetailPane(
+          task: record,
+          tab: 0,
+          onTab: (_) {},
+          onClose: () {},
+          child: QueueTaskOverview(
+            task: record,
+            card: QueuePresentation.taskActionCard(record),
+            actions: const {},
+            tasks: [
+              record,
+              {'id': previousId},
+            ],
+            onOpenTask: (item) => opened = item['id'] as String,
+            onBindServer: () => fail('Unassigned task offered server binding'),
+          ),
+        ),
+        size: const Size(416, 700),
+        scale: 1.25,
+      );
+      expect(find.text(title), findsOneWidget, reason: state);
+      for (final label in [
+        '最新版本',
+        '固定版本',
+        '未授权',
+        '原快照',
+        'GPU 实例',
+        '服务器',
+        '工作目录',
+        'SSH 终端',
+        id,
+      ]) {
+        expect(find.textContaining(label), findsNothing, reason: state);
+      }
+      if (state == 'withdrawn') {
+        expect(find.text('已手动撤回，未占用 GPU。'), findsOneWidget);
+      }
+      expect(find.text('15 分钟'), findsOneWidget);
+      expect(find.text('20 分钟'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }
+    await tester.tap(find.text('任务号 GQ-01234567…'));
+    await tester.pump();
+    expect(copied, id);
+    await tester.tap(find.text('上一版本'));
+    expect(opened, previousId);
+
+    for (final state in ['ready', 'superseded']) {
+      final record = <String, dynamic>{
+        'id': id,
+        'state': state,
+        'latest_task_id': latestId,
+      };
+      opened = null;
+      await show(
+        tester,
+        QueueTaskOverview(
+          task: record,
+          card: QueuePresentation.taskActionCard(record),
+          actions: const {},
+          tasks: [
+            record,
+            {'id': latestId},
+          ],
+          onOpenTask: (item) => opened = item['id'] as String,
+        ),
+        size: const Size(416, 700),
+      );
+      final latest = find.textContaining('最新版本');
+      expect(latest, findsOneWidget);
+      await tester.tap(latest);
+      expect(opened, latestId);
+    }
+  });
+
+  testWidgets(
+    'overview opens available tools for running and completed tasks',
+    (tester) async {
+      const labels = ['更改服务器', '关联服务器监控', 'SSH 终端', '工作目录 / SFTP'];
+      String? opened;
+      for (final (state, bound, hasDirectory) in [
+        ('running', false, true),
+        ('running', true, false),
+        ('running', true, true),
+        ('completed', true, true),
+      ]) {
+        final record = <String, dynamic>{
+          'id': 'GQ-0123456789abcdef',
+          'name': '示例训练任务',
+          'state': state,
+          'execution': {
+            'instance_id': 'instance-fixture',
+            if (hasDirectory) 'workspace': '/tmp/example-home/code',
+          },
+        };
+        await show(
+          tester,
+          QueueDetailPane(
+            task: record,
+            tab: 0,
+            onTab: (_) {},
+            onClose: () {},
+            child: QueueTaskOverview(
+              task: record,
+              card: QueuePresentation.taskActionCard(record),
+              actions: const {},
+              tasks: [record],
+              onOpenTask: (_) {},
+              serverName: bound ? '示例服务器' : null,
+              onBindServer: () => opened = bound ? labels[0] : '关联服务器',
+              onMonitor: () => opened = labels[1],
+              onTerminal: () => opened = labels[2],
+              onDirectory: () => opened = labels[3],
+            ),
+          ),
+          size: const Size(416, 720),
+          scale: 1.5,
+        );
+        expect(find.text('GPU 实例：instance-fixture'), findsOneWidget);
+        expect(
+          find.text('工作目录：/tmp/example-home/code'),
+          hasDirectory ? findsOneWidget : findsNothing,
+        );
+        final available = bound
+            ? labels.take(hasDirectory ? labels.length : labels.length - 1)
+            : ['关联服务器'];
+        expect(find.byType(OutlinedButton), findsNWidgets(available.length));
+        for (final label in available) {
+          final button = find.widgetWithText(OutlinedButton, label);
+          await tester.ensureVisible(button);
+          await tester.pumpAndSettle();
+          await tester.tap(button);
+          expect(opened, label, reason: state);
         }
         expect(tester.takeException(), isNull);
       }

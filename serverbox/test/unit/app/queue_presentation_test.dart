@@ -296,10 +296,7 @@ void main() {
       expect(successor.secondary, [QueueTaskAction.copySummary]);
     }
     expect(card('completed').primary, QueueTaskAction.results);
-    expect(card('completed').secondary, [
-      QueueTaskAction.directory,
-      QueueTaskAction.deleteRecord,
-    ]);
+    expect(card('completed').secondary, [QueueTaskAction.deleteRecord]);
   });
 
   test('closed exceptions keep their archive status and recorded actions', () {

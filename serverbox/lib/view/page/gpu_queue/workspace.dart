@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:server_box/core/gpu_queue/presentation.dart';
+import 'package:server_box/core/gpu_queue/protocol.dart';
 
 class QueueWelcome extends StatelessWidget {
   const QueueWelcome({super.key, required this.hasServers, required this.onAdd, required this.onGuide});
@@ -336,6 +337,155 @@ class QueueDetailPane extends StatelessWidget {
   );
 }
 
+class QueueTaskOverview extends StatelessWidget {
+  const QueueTaskOverview({
+    super.key,
+    required this.task,
+    required this.card,
+    required this.actions,
+    required this.tasks,
+    required this.onOpenTask,
+    this.serverName,
+    this.onBindServer,
+    this.onMonitor,
+    this.onTerminal,
+    this.onDirectory,
+    this.details = const [],
+  });
+
+  final Map<String, dynamic> task;
+  final QueueTaskActionCardData card;
+  final Map<QueueTaskAction, VoidCallback?> actions;
+  final List<Map<String, dynamic>> tasks;
+  final ValueChanged<Map<String, dynamic>> onOpenTask;
+  final String? serverName;
+  final VoidCallback? onBindServer, onMonitor, onTerminal, onDirectory;
+  final List<Widget> details;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final id = task['id'] as String;
+    VoidCallback? openVersion(Object? versionId) {
+      if (versionId == null || versionId == id) return null;
+      final linked = tasks.where((item) => item['id'] == versionId).firstOrNull;
+      return linked == null ? null : () => onOpenTask(linked);
+    }
+
+    final openPrevious = openVersion(task['previous_task_id']);
+    final latest = task['latest_task_id'];
+    final openLatest = latest == card.versionId ? null : openVersion(latest);
+    final openCardVersion = openVersion(card.versionId);
+    final instance = QueuePresentation.assignedInstance(task);
+    final directory = QueueTarget.directory(task);
+    final accessInfo = {
+      'GPU 实例': ?instance,
+      '服务器': ?serverName,
+      '工作目录': ?directory,
+    };
+    final accessActions = {
+      if (onBindServer case final bind? when instance != null)
+        (serverName == null ? '关联服务器' : '更改服务器'): bind,
+      if (onMonitor case final monitor? when serverName != null)
+        '关联服务器监控': monitor,
+      if (onTerminal case final terminal? when serverName != null)
+        'SSH 终端': terminal,
+      if (onDirectory case final open?
+          when serverName != null && directory != null)
+        '工作目录 / SFTP': open,
+    };
+    final description = (task['description'] as String?)?.trim();
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        QueueTaskActionCard(
+          data: card,
+          actions: {
+            ...actions,
+            QueueTaskAction.latest: openCardVersion,
+            QueueTaskAction.latestReady: openCardVersion,
+          },
+        ),
+        const SizedBox(height: 12),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: id));
+              if (context.mounted) {
+                ScaffoldMessenger.of(context)
+                    .showSnackBar(const SnackBar(content: Text('已复制完整任务 ID')));
+              }
+            },
+            icon: const Icon(Icons.copy_outlined, size: 16),
+            label: Text('任务号 ${QueuePresentation.shortTaskId(id)}'),
+          ),
+        ),
+        if (description != null &&
+            description.isNotEmpty &&
+            description != task['name'])
+          SelectableText(description, style: theme.textTheme.bodySmall),
+        if (openPrevious != null || openLatest != null)
+          Wrap(
+            spacing: 8,
+            children: [
+              if (openPrevious != null)
+                TextButton(
+                  onPressed: openPrevious,
+                  child: Text(
+                    task['version_relation'] == 'retry' ? '原失败任务' : '上一版本',
+                  ),
+                ),
+              if (openLatest != null)
+                TextButton(onPressed: openLatest, child: const Text('最新版本')),
+            ],
+          ),
+        const SizedBox(height: 12),
+        Text('申请资源', style: theme.textTheme.titleMedium),
+        const SizedBox(height: 6),
+        Table(
+          columnWidths: const {0: FlexColumnWidth(), 1: FlexColumnWidth(1.6)},
+          children: [
+            for (final spec in QueuePresentation.resourceSpecs(task).entries)
+              TableRow(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8, bottom: 4),
+                    child: Text(spec.key, style: theme.textTheme.bodySmall),
+                  ),
+                  SelectableText(spec.value, style: theme.textTheme.bodySmall),
+                ],
+              ),
+          ],
+        ),
+        if (accessInfo.isNotEmpty || accessActions.isNotEmpty) ...[
+          const Divider(height: 24),
+          for (final info in accessInfo.entries)
+            SelectableText(
+              '${info.key}：${info.value}',
+              style: theme.textTheme.bodySmall,
+            ),
+          if (accessActions.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                for (final action in accessActions.entries)
+                  OutlinedButton(
+                    onPressed: action.value,
+                    child: Text(action.key),
+                  ),
+              ],
+            ),
+          ],
+        ],
+        ...details,
+      ],
+    );
+  }
+}
+
 class QueueTaskActionCard extends StatelessWidget {
   const QueueTaskActionCard({
     super.key,
@@ -349,7 +499,9 @@ class QueueTaskActionCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final primary = data.primary;
+    final primary = data.versionId != null && actions[data.primary] == null
+        ? null
+        : data.primary;
     return Material(
       color: theme.colorScheme.surfaceContainerHighest,
       borderRadius: BorderRadius.circular(8),
