@@ -207,4 +207,174 @@ void main() {
     expect(QueuePresentation.stepStatus(null), '等待执行');
     expect(QueuePresentation.stepStatus('new_internal_state'), '状态待核查');
   });
+
+  test('the action card uses only the control offered by the server', () {
+    const id = 'GQ-0123456789abcdef';
+    const nextId = 'GQ-fedcba9876543210';
+    QueueTaskActionCardData card(
+      String state, {
+      String? control,
+      String? latest,
+      String? ready,
+      bool auto = false,
+    }) => QueuePresentation.taskActionCard(
+      {
+        'id': id,
+        'state': state,
+        if (control != null) 'control_action': {'action': control},
+      'latest_task_id': latest,
+      'latest_ready_id': ready,
+      },
+      auto: auto,
+      queueRank: state == 'queued' ? 2 : null,
+    );
+
+    expect(card('ready').primary, QueueTaskAction.start);
+    expect(card('ready').secondary, isEmpty);
+    final manual = card('ready', control: 'withdraw', auto: true);
+    expect(manual.primary, isNull);
+    expect(manual.secondary, [
+      QueueTaskAction.editMode,
+      QueueTaskAction.withdrawDraft,
+    ]);
+    final queued = card('queued', control: 'withdraw');
+    expect(queued.conclusion, contains('第 2 位'));
+    expect(queued.primary, isNull);
+    expect(queued.secondary, [
+      QueueTaskAction.removeFromQueue,
+      QueueTaskAction.moveUp,
+      QueueTaskAction.moveDown,
+    ]);
+    for (final state in ['waiting_gpu', 'checking_resources']) {
+      expect(card(state, control: 'withdraw').secondary, [
+        QueueTaskAction.removeFromQueue,
+      ]);
+    }
+    expect(card('dispatching', control: 'stop').secondary, [
+      QueueTaskAction.stop,
+    ]);
+    for (final state in ['starting', 'running', 'stopping']) {
+      expect(card(state).primary, QueueTaskAction.logs);
+    }
+    expect(card('running', control: 'stop').secondary, [QueueTaskAction.stop]);
+    expect(card('stopping', control: 'close').secondary, [
+      QueueTaskAction.close,
+    ]);
+    for (final state in [
+      'failed',
+      'interrupted',
+      'execution_unknown',
+      'blocked',
+    ]) {
+      expect(card(state).primary, isNull);
+      expect(card(state).secondary, [QueueTaskAction.copyError]);
+      final close = card(state, control: 'close');
+      expect(close.primary, QueueTaskAction.close);
+      expect(close.secondary, [QueueTaskAction.copyError]);
+      final retry = card(state, control: 'close', ready: nextId, latest: id);
+      expect(retry.primary, QueueTaskAction.latestReady);
+      expect(retry.versionId, nextId);
+      expect(retry.secondary, [
+        QueueTaskAction.copyError,
+        QueueTaskAction.close,
+      ]);
+    }
+    expect(
+      card('execution_unknown', control: 'stop').detail,
+      contains('可能仍占用 GPU'),
+    );
+    expect(
+      card('failed', control: 'close', ready: id).primary,
+      QueueTaskAction.close,
+    );
+    for (final state in ['withdrawn', 'superseded']) {
+      expect(card(state, latest: id).primary, isNull);
+      expect(card(state).secondary, [QueueTaskAction.copySummary]);
+      final successor = card(state, latest: nextId);
+      expect(successor.primary, QueueTaskAction.latest);
+      expect(successor.versionId, nextId);
+      expect(successor.secondary, [QueueTaskAction.copySummary]);
+    }
+    expect(card('completed').primary, QueueTaskAction.results);
+    expect(card('completed').secondary, [
+      QueueTaskAction.directory,
+      QueueTaskAction.deleteRecord,
+    ]);
+  });
+
+  test('closed exceptions keep their archive status and recorded actions', () {
+    const nextId = 'GQ-fedcba9876543210';
+    for (final task in [
+      {'state': 'interrupted', 'review_closed': true},
+      {
+        'state': 'stopped',
+        'control_receipts': [{'outcome': 'review_closed'}],
+      },
+    ]) {
+      expect(QueuePresentation.taskLabel(task), '已异常结案');
+      expect(QueuePresentation.canCleanup(task), isTrue);
+      expect(QueuePresentation.needsAttention(task), isFalse);
+      expect(QueuePresentation.taskSummary(task), contains('已异常结案'));
+      final card = QueuePresentation.taskActionCard({
+        ...task,
+        'latest_ready_id': nextId,
+      });
+      expect(card.conclusion, contains('异常已结案'));
+      expect(card.primary, QueueTaskAction.latestReady);
+      expect(card.versionId, nextId);
+      expect(card.secondary, [QueueTaskAction.logs, QueueTaskAction.copySummary]);
+    }
+  });
+
+  test(
+    'the action card uses queue phases, matching live counters and reported elapsed time',
+    () {
+      final waiting = QueuePresentation.taskActionCard({
+        'state': 'waiting_gpu',
+        'phase': '等待前序任务释放资源。',
+      });
+      expect(waiting.conclusion, '等待前序任务释放资源。');
+      final running = <String, dynamic>{
+        'state': 'running',
+        'stage': 0,
+        'steps': ['模型训练', '整理结果'],
+        'phase_updated_at': '2026-10-24T12:01:00Z',
+        'progress': {
+          'source': 'training_log',
+          'step_index': 0,
+          'epoch': 2.5,
+          'step': 25,
+          'total_steps': 100,
+          'updated_at': '2026-10-24T12:02:00Z',
+        },
+      };
+      final live = QueuePresentation.taskActionCard(running);
+      expect(live.conclusion, '正在执行：模型训练');
+      expect(live.detail, contains('12:02:00 UTC'));
+      expect(live.progress, [
+        (label: 'Epoch 2.5', fraction: null),
+        (label: 'Step 25 / 100', fraction: 0.25),
+      ]);
+      final later = QueuePresentation.taskActionCard({...running, 'stage': 1});
+      expect(later.conclusion, '正在执行：整理结果');
+      expect(later.progress, isEmpty);
+      final cached = QueuePresentation.taskActionCard(
+        running,
+        connected: false,
+      );
+      expect(cached.detail, contains('上次快照'));
+      final archived = QueuePresentation.taskActionCard({
+        ...running,
+        'progress': {...running['progress'], 'source': 'archived_training_log'},
+      });
+      expect(archived.progress, isEmpty);
+      expect(
+        QueuePresentation.taskActionCard({
+          'state': 'completed',
+          'elapsed': '18 分钟',
+        }).detail,
+        '总耗时 18 分钟',
+      );
+    },
+  );
 }

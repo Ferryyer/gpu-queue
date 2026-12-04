@@ -74,11 +74,28 @@ class QueuePanel extends StatelessWidget {
 class QueueStatusBadge extends StatelessWidget {
   const QueueStatusBadge({super.key, required this.task});
   final Map<String, dynamic> task;
+
+  static IconData iconFor(Object? state) => switch (state) {
+    'ready' => Icons.play_circle_outline,
+    'queued' || 'waiting_gpu' => Icons.schedule,
+    'checking_resources' => Icons.manage_search,
+    'dispatching' => Icons.outbox_outlined,
+    'starting' || 'running' => Icons.bolt,
+    'stopping' || 'stopped' => Icons.stop_circle_outlined,
+    'failed' || 'interrupted' => Icons.error_outline,
+    'blocked' || 'execution_unknown' => Icons.warning_amber_rounded,
+    'withdrawn' || 'cancelled' => Icons.cancel_outlined,
+    'superseded' => Icons.history,
+    'completed' => Icons.check_circle_outline,
+    _ => Icons.help_outline,
+  };
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final failed = QueuePresentation.needsAttention(task);
-    final done = task['state'] == 'completed' || QueuePresentation.reviewClosed(task);
+    final closed = QueuePresentation.reviewClosed(task);
+    final done = task['state'] == 'completed' || closed;
     final color = failed
         ? colors.error
         : done
@@ -88,13 +105,7 @@ class QueueStatusBadge extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         Icon(
-          failed
-              ? Icons.error_outline
-              : done
-              ? Icons.check
-              : task['state'] == 'running'
-              ? Icons.play_circle_outline
-              : Icons.schedule,
+          closed ? Icons.check : iconFor(task['state']),
           size: 14,
           color: color,
         ),
@@ -323,6 +334,97 @@ class QueueDetailPane extends StatelessWidget {
       ],
     ),
   );
+}
+
+class QueueTaskActionCard extends StatelessWidget {
+  const QueueTaskActionCard({
+    super.key,
+    required this.data,
+    required this.actions,
+  });
+
+  final QueueTaskActionCardData data;
+  final Map<QueueTaskAction, VoidCallback?> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final primary = data.primary;
+    return Material(
+      color: theme.colorScheme.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(data.conclusion, style: theme.textTheme.titleMedium),
+            if (data.reason case final reason?) ...[
+              const SizedBox(height: 6),
+              Text(
+                reason,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: theme.colorScheme.error),
+              ),
+            ],
+            for (final counter in data.progress) ...[
+              const SizedBox(height: 8),
+              Text(counter.label, style: theme.textTheme.bodySmall),
+              if (counter.fraction case final fraction?)
+                LinearProgressIndicator(
+                  value: fraction,
+                  semanticsLabel: counter.label,
+                ),
+            ],
+            if (data.detail case final detail? when detail.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(detail, style: theme.textTheme.bodySmall),
+            ],
+            if (primary != null || data.secondary.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (primary != null)
+                    FilledButton(
+                      onPressed: actions[primary],
+                      child: Text(primary.label),
+                    ),
+                  for (final action in data.secondary)
+                    switch (action) {
+                      QueueTaskAction.moveUp ||
+                      QueueTaskAction.moveDown => IconButton(
+                        tooltip: action.label,
+                        onPressed: actions[action],
+                        icon: Icon(
+                          action == QueueTaskAction.moveUp
+                              ? Icons.arrow_upward
+                              : Icons.arrow_downward,
+                        ),
+                      ),
+                      _ => TextButton(
+                        onPressed: actions[action],
+                        style:
+                            action == QueueTaskAction.stop ||
+                                action == QueueTaskAction.deleteRecord
+                            ? TextButton.styleFrom(
+                                foregroundColor: theme.colorScheme.error,
+                              )
+                            : null,
+                        child: Text(action.label),
+                      ),
+                    },
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class QueueLogView extends StatelessWidget {

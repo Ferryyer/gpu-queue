@@ -2,6 +2,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:server_box/core/gpu_queue/presentation.dart';
 import 'package:server_box/core/utils/gpu_queue_theme.dart';
 import 'package:server_box/view/page/gpu_queue/swipe_delete.dart';
 import 'package:server_box/view/page/gpu_queue/workspace.dart';
@@ -325,6 +326,220 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'detail switches states with one filled action and distinct icons',
+    (tester) async {
+      const id = 'GQ-0123456789abcdef';
+      const nextId = 'GQ-fedcba9876543210';
+      final cases =
+          <
+            ({
+              String state,
+              String? control,
+              String? next,
+              String? primary,
+              String secondary,
+              IconData icon,
+            })
+          >[
+            (
+              state: 'ready',
+              control: 'withdraw',
+              next: null,
+              primary: '开始运行',
+              secondary: '撤回草稿',
+              icon: Icons.play_circle_outline,
+            ),
+            (
+              state: 'queued',
+              control: 'withdraw',
+              next: null,
+              primary: null,
+              secondary: '移出队列',
+              icon: Icons.schedule,
+            ),
+            (
+              state: 'running',
+              control: 'stop',
+              next: null,
+              primary: '查看实时日志',
+              secondary: '停止任务',
+              icon: Icons.bolt,
+            ),
+            (
+              state: 'failed',
+              control: 'close',
+              next: nextId,
+              primary: '前往最新待启动版本',
+              secondary: '复制报错给 Agent 排查',
+              icon: Icons.error_outline,
+            ),
+            (
+              state: 'execution_unknown',
+              control: 'close',
+              next: null,
+              primary: '确认异常结案',
+              secondary: '复制报错给 Agent 排查',
+              icon: Icons.warning_amber_rounded,
+            ),
+            (
+              state: 'withdrawn',
+              control: null,
+              next: null,
+              primary: null,
+              secondary: '复制任务摘要',
+              icon: Icons.cancel_outlined,
+            ),
+            (
+              state: 'withdrawn',
+              control: null,
+              next: nextId,
+              primary: '查看最新版本',
+              secondary: '复制任务摘要',
+              icon: Icons.cancel_outlined,
+            ),
+            (
+              state: 'superseded',
+              control: null,
+              next: nextId,
+              primary: '查看最新版本',
+              secondary: '复制任务摘要',
+              icon: Icons.history,
+            ),
+            (
+              state: 'completed',
+              control: null,
+              next: null,
+              primary: '查看结果文件',
+              secondary: '打开工作目录',
+              icon: Icons.check_circle_outline,
+            ),
+          ];
+      var current = cases.first;
+      QueueTaskAction? tapped;
+      late StateSetter change;
+      await show(
+        tester,
+        StatefulBuilder(
+          builder: (context, update) {
+            change = update;
+            final record = <String, dynamic>{
+              'id': id,
+              'state': current.state,
+              'name': '示例任务',
+              if (current.control != null)
+                'control_action': {'action': current.control},
+              if (current.next != null) 'latest_task_id': current.next,
+              if (current.state == 'failed') 'latest_ready_id': current.next,
+              if (current.state == 'failed') 'failureReason': '示例报错内容' * 160,
+              if (current.state == 'running')
+                'progress': {
+                  'source': 'training_log',
+                  'step_index': 0,
+                  'step': 25,
+                  'total_steps': 100,
+                },
+            };
+            return QueueDetailPane(
+              task: record,
+              tab: 0,
+              onTab: (_) {},
+              onClose: () {},
+              child: ListView(
+                children: [
+                  QueueTaskActionCard(
+                    data: QueuePresentation.taskActionCard(record),
+                    actions: {
+                      for (final action in QueueTaskAction.values)
+                        action: () => tapped = action,
+                    },
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+        size: const Size(416, 640),
+        scale: 1.5,
+      );
+
+      for (final entry in cases) {
+        change(() => current = entry);
+        await tester.pumpAndSettle();
+        expect(find.byIcon(entry.icon), findsOneWidget, reason: entry.state);
+        expect(
+          find.byType(FilledButton),
+          entry.primary == null ? findsNothing : findsOneWidget,
+        );
+        if (entry.primary case final label?) {
+          final button = find.widgetWithText(FilledButton, label);
+          if (entry.state == 'failed') {
+            expect(button.hitTestable(), findsOneWidget);
+          }
+          await tester.ensureVisible(button);
+          await tester.tap(button);
+          expect(tapped?.label, label);
+        }
+        expect(
+          find.widgetWithText(TextButton, entry.secondary),
+          findsOneWidget,
+        );
+        if (entry.state == 'running') {
+          expect(
+            tester
+                .widget<LinearProgressIndicator>(
+                  find.byType(LinearProgressIndicator),
+                )
+                .value,
+            0.25,
+          );
+          final stop = tester.widget<TextButton>(
+            find.widgetWithText(TextButton, '停止任务'),
+          );
+          expect(
+            stop.style?.foregroundColor?.resolve({}),
+            Theme.of(
+              tester.element(find.byType(QueueTaskActionCard)),
+            ).colorScheme.error,
+          );
+        }
+        if (entry.state == 'withdrawn' || entry.state == 'superseded') {
+          expect(find.textContaining('Agent'), findsNothing);
+        }
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
+
+  testWidgets('auto monitoring switches to edit without activating start', (
+    tester,
+  ) async {
+    final draft = {
+      'state': 'ready',
+      'control_action': {'action': 'withdraw'},
+    };
+    var auto = true, starts = 0;
+    await show(
+      tester,
+      StatefulBuilder(
+        builder: (context, update) => QueueTaskActionCard(
+          data: QueuePresentation.taskActionCard(draft, auto: auto),
+          actions: {
+            QueueTaskAction.editMode: () => update(() => auto = false),
+            QueueTaskAction.start: () => starts++,
+          },
+        ),
+      ),
+    );
+    expect(find.textContaining('当前正在自动监看'), findsOneWidget);
+    expect(find.byType(FilledButton), findsNothing);
+    await tester.tap(find.text('切回编辑模式'));
+    await tester.pumpAndSettle();
+    expect(starts, 0);
+    await tester.tap(find.widgetWithText(FilledButton, '开始运行'));
+    expect(starts, 1);
+  });
 
   testWidgets(
     'poll rebuild preserves focus, selection and scroll and scales task rows',
