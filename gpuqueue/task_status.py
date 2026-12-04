@@ -5,6 +5,21 @@ import json
 import re
 
 
+PREPARATION_PASSED = 'CPU 准备检查已通过'
+PREPARATION_EVENTS = {
+    PREPARATION_PASSED,
+    'CPU 准备检查通过，等待你在网页点击开始',
+    'CPU 准备检查通过，等待本人启动授权',
+    '准备检查已通过，等待点击开始',
+}
+
+
+def preparation_event(event, state):
+    if not isinstance(event, str) or event not in PREPARATION_EVENTS:
+        return event
+    return '准备检查已通过，等待点击开始' if state == 'ready' else PREPARATION_PASSED
+
+
 STATE_PHASES = {
     'ready': '等待点击开始',
     'queued': '等待执行',

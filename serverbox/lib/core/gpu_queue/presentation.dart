@@ -39,6 +39,8 @@ class QueueTaskActionCardData {
   final List<({String label, double? fraction})> progress;
 }
 
+typedef QueueTimelineEntry = ({String label, DateTime? at, String? detail});
+
 /// Human-readable queue data. Missing values stay missing, and historical GPU
 /// readings never become live metrics merely because an SSH session is open.
 abstract final class QueuePresentation {
@@ -145,12 +147,137 @@ abstract final class QueuePresentation {
     return null;
   }
 
-  static String overviewEvent(Object? line) => switch (line) {
-    '代码和配置已固定版本' => '代码和配置已保存',
-    '代码快照已校验' => '代码文件已检查',
-    '草稿已撤回，原快照已保留' => '已手动撤回，未占用 GPU',
-    _ => '$line',
+  static const _preparationEvents = {
+    'CPU 准备检查通过，等待你在网页点击开始',
+    'CPU 准备检查通过，等待本人启动授权',
+    'CPU 准备检查已通过',
+    '准备检查已通过，等待点击开始',
   };
+
+  static String _preparationEvent(Object? state) =>
+      state == 'ready' ? '准备检查已通过，等待点击开始' : 'CPU 准备检查已通过';
+
+  static List<QueueTimelineEntry> timeline(Map<String, dynamic> task) {
+    final state = task['state'];
+    final events = (task['events'] as List? ?? []).whereType<String>().toList();
+    final steps = (task['step_records'] as List? ?? []).whereType<Map>();
+    final starts =
+        steps.map((step) => taskTime(step['started_at'])).nonNulls.toList()
+          ..sort();
+    final finishes =
+        steps.map((step) => taskTime(step['finished_at'])).nonNulls.toList()
+          ..sort();
+    final receipts = (task['control_receipts'] as List? ?? []).whereType<Map>();
+    bool hasReceipt(String outcome) =>
+        receipts.any((receipt) => receipt['outcome'] == outcome);
+    QueueTimelineEntry entry(String label, [Object? at, String? detail]) =>
+        (label: label, at: at is DateTime ? at : taskTime(at), detail: detail);
+
+    const saved = '代码和配置已固定版本';
+    const webApproval = '你在网页点击了开始，授权执行这一版完整流程';
+    const chatApproval = '你在飞书对话确认了这一版任务的启动授权';
+    const dispatched = '复用可用 GPU，完整流程已提交；每一步成功后才进入下一步';
+    const stopRequest = '你在网页请求停止任务；已有产物保留，后续步骤不再执行';
+    const stopped = '已确认任务停止；不会自动重跑；停止任务不等于释放 GPU';
+    const withdrawn = '草稿已撤回，原快照已保留';
+    const finished = {
+      '全部步骤成功完成',
+      '当前步骤失败，后续步骤停止；已有产物保留',
+      '任务达到运行硬时限；进程已退出，已有产物和日志保留',
+    };
+
+    final finishEvent = events.where(finished.contains).lastOrNull;
+    final closed = reviewClosed(task);
+    final outcomes = <QueueTimelineEntry>[
+      if (finishEvent != null || state == 'completed' || state == 'failed')
+        entry(
+          finishEvent ?? taskStatus(state),
+          state == 'completed' || state == 'failed'
+              ? (closed ? null : taskTime(task['phase_updated_at'])) ??
+                    finishes.lastOrNull
+              : null,
+        ),
+      if (!hasReceipt('stop_requested') &&
+          !hasReceipt('withdrawn') &&
+          state != 'cancelled' &&
+          (task['stop_requested_at'] != null || events.contains(stopRequest)))
+        entry('已记录停止请求', task['stop_requested_at']),
+      if (!hasReceipt('withdrawn') &&
+          (state == 'withdrawn' ||
+              state == 'cancelled' ||
+              events.contains(withdrawn)))
+        entry(
+          state == 'cancelled' ? '已移出队列' : '已手动撤回，未占用 GPU',
+          task['withdrawn_at'] ?? task['stop_requested_at'],
+        ),
+      if (state == 'stopped' || events.contains(stopped))
+        entry(events.contains(stopped) ? stopped : '已证实终止', task['stopped_at']),
+      if (closed && !hasReceipt('review_closed'))
+        entry('已异常结案', task['review_closed_at']),
+      for (final receipt in receipts)
+        if (controlOutcomes[receipt['outcome']] case final label?)
+          entry(
+            label,
+            receipt['at'],
+            [
+              if (receipt['attempt'] case {'job': final String job}
+                  when job.isNotEmpty)
+                job,
+              if (receipt['evidence'] case final String evidence
+                  when evidence.isNotEmpty)
+                evidence,
+            ].join(' · '),
+          ),
+    ];
+    // Keep stable ordering for simultaneous receipts and put undated outcomes last.
+    final orderedOutcomes = outcomes.indexed.toList()
+      ..sort((a, b) {
+        final first = a.$2.at, second = b.$2.at;
+        final order = first == null
+            ? (second == null ? 0 : 1)
+            : second == null
+            ? -1
+            : first.compareTo(second);
+        return order == 0 ? a.$1.compareTo(b.$1) : order;
+      });
+    final handled = {
+      saved,
+      ..._preparationEvents,
+      webApproval,
+      chatApproval,
+      dispatched,
+      stopRequest,
+      stopped,
+      withdrawn,
+      ...finished,
+    };
+    return [
+      if (task['created_at'] != null) entry('已提交任务', task['created_at']),
+      if (events.contains(saved)) entry('代码和配置已保存'),
+      if (events.any(_preparationEvents.contains))
+        entry(_preparationEvent(state)),
+      if (task['approved_at'] != null ||
+          events.contains(webApproval) ||
+          events.contains(chatApproval))
+        entry(
+          task['approval_receipt_id'] != null || events.contains(chatApproval)
+              ? '已通过飞书确认启动授权'
+              : '已确认启动授权',
+          task['approved_at'],
+        ),
+      if (task['claimed_at'] != null || state == 'dispatching')
+        entry('正在派发任务', task['claimed_at']),
+      if (events.contains(dispatched)) entry(dispatched),
+      if (starts.isNotEmpty || state == 'running' || state == 'starting')
+        entry(
+          state == 'starting' ? '执行入口正在核验环境' : '任务已开始运行',
+          starts.firstOrNull,
+        ),
+      for (final event in events)
+        if (!handled.contains(event) && event.trim().isNotEmpty) entry(event),
+      for (final outcome in orderedOutcomes) outcome.$2,
+    ];
+  }
 
   static String version(Map<String, dynamic> task) {
     final value = task['version'] ?? task['digest'];
@@ -203,6 +330,13 @@ abstract final class QueuePresentation {
     String two(int value) => value.toString().padLeft(2, '0');
     return '${at.year}-${two(at.month)}-${two(at.day)} '
         '${two(at.hour)}:${two(at.minute)}:${two(at.second)} UTC';
+  }
+
+  static String detailTime(DateTime at) {
+    final beijing = at.toUtc().add(const Duration(hours: 8));
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${two(beijing.month)}-${two(beijing.day)} '
+        '${two(beijing.hour)}:${two(beijing.minute)}';
   }
 
   static const attentionStates = {'failed', 'interrupted', 'blocked', 'execution_unknown'};
@@ -404,7 +538,7 @@ abstract final class QueuePresentation {
                 phase != '正在执行任务步骤')
               phase,
             if (!connected) '连接中断，显示上次快照。',
-            if (updated != null) '最近更新 ${_taskTimestamp(updated)}',
+            if (updated != null) '最近更新 ${detailTime(updated)}',
           ].join('\n'),
           progress: counters,
           primary: QueueTaskAction.logs,

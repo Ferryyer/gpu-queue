@@ -1037,7 +1037,6 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     VoidCallback? confirm(String label) => enabled && control is Map
         ? () => _confirmControl(queue, task, control, label)
         : null;
-    final receipts = (task['control_receipts'] as List? ?? []).whereType<Map>();
     final steps = (task['step_records'] as List? ?? [])
         .cast<Map<String, dynamic>>();
     final names = task['steps'] as List? ?? [];
@@ -1051,10 +1050,6 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
       updateDetail(() {});
     }
 
-    final checksAndEvents = [
-      ...(task['checks'] as List? ?? []),
-      ...(task['events'] as List? ?? []),
-    ];
     Widget overview(BuildContext context, StateSetter updateDetail) {
       final target = instance == null ? null : _target(service, task, servers);
       return QueueTaskOverview(
@@ -1159,30 +1154,6 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
             const Text('撤单与停止确认需要更新个人任务服务。'),
           if (resource != null)
             QueueResourceView(resource: resource, connected: queue.connected),
-          if (receipts.isNotEmpty ||
-              checksAndEvents.isNotEmpty ||
-              state == 'stopped' &&
-                  task['stopped_at'] != null &&
-                  !QueuePresentation.reviewClosed(task)) ...[
-            const SizedBox(height: 24),
-            Text('准备检查与事件', style: Theme.of(context).textTheme.titleLarge),
-            for (final receipt in receipts)
-              SelectableText(
-                [
-                  QueuePresentation.controlOutcomes[receipt['outcome']],
-                  receipt['actor']?['account'],
-                  receipt['at'],
-                  receipt['attempt']?['job'],
-                  receipt['evidence'],
-                ].whereType<String>().join(' · '),
-              ),
-            if (state == 'stopped' &&
-                task['stopped_at'] != null &&
-                !QueuePresentation.reviewClosed(task))
-              SelectableText('已证实终止 · ${task['stopped_at']}'),
-            for (final line in checksAndEvents)
-              Text('· ${QueuePresentation.overviewEvent(line)}'),
-          ],
         ],
       );
     }
