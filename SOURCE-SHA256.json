@@ -60,7 +60,7 @@
   "serverbox/lib/core/gpu_queue/protocol.dart": "5e17ea93d9bafc7df9872ffd3b902d7cd8b2a6fc2fefcb0fa137e8a24e5f0e95",
   "serverbox/lib/core/utils/gpu_queue.dart": "d03bc0fb6b834f0b6b34e9c842d45290abb70eee52192d10744d643d6e78d3be",
   "serverbox/lib/core/utils/gpu_queue_theme.dart": "56f24afdb62cb6d19a405e0d04ed1af0834cb3b317ebd63b3c81fb836af0d860",
-  "serverbox/lib/view/page/gpu_queue/page.dart": "bbf36253e62df4558f23adf56f86198c72d032a1a3b97058465374633605a1a5",
+  "serverbox/lib/view/page/gpu_queue/page.dart": "4110e27807e52159389128a72a0379d588ff68b6f081fedb46982b67e5549859",
   "serverbox/lib/view/page/server/detail/bar_actions.dart": "5e1e70040a6fe5e782a94691198f4311ada7196a44da240bf8f5fefe33b3281e",
   "serverbox/lib/view/page/setting/about.dart": "91f55cb7948bf3df042b56cf16cbfc2e4fc2816021f1157c59840d6090a1f591",
   "serverbox/lib/view/page/setting/entry.dart": "ba2458b4597053dfed03c774f014068dd193d45862a41c334fc5b44c48f5acd0",
