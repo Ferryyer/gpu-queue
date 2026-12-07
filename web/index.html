@@ -77,5 +77,22 @@ gpuq submit --manifest &lt;任务文件绝对路径&gt; --source codex</pre>
 <p id="stop-error" role="alert" hidden></p>
 <div class="stop-actions"><button class="button secondary" id="cancel-stop">取消</button><button class="button danger" id="confirm-stop"></button></div>
 </dialog>
+<dialog id="version-dialog" aria-labelledby="version-title">
+<div class="dialog-heading"><h2 id="version-title"></h2></div>
+<p id="version-context" class="muted"></p>
+<form id="version-form">
+<fieldset id="version-fields" class="version-fields">
+<label>标题 <input name="title" required maxlength="160"></label>
+<label>说明 <textarea name="description" rows="3"></textarea></label>
+<label>卡数 <input name="gpus" type="number" min="1" max="8" step="1" required></label>
+<label>每卡显存（GB） <input name="memory_gb" type="number" step="any" placeholder="未指定"></label>
+<label>预计时长（小时） <input name="estimated_hours" type="number" step="any" required></label>
+<label>资源类型 <select name="type"><option>H卡离线</option><option>4090联网</option></select></label>
+<label id="version-runtime">硬时限（秒） <input name="runtime_limit_seconds" type="number" min="1" max="64799" step="1" placeholder="无硬时限"></label>
+</fieldset>
+<p id="version-error" role="alert" hidden></p>
+<div class="stop-actions"><button class="button secondary" type="button" id="cancel-version">取消</button><button class="button primary" id="save-version" type="submit"></button></div>
+</form>
+</dialog>
 <script type="module" src="app.js"></script>
 </body></html>

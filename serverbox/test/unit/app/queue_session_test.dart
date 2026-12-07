@@ -116,7 +116,7 @@ void main() {
     },
   );
   test(
-    'Auto rejects start and reorder while retaining explicit Stop',
+    'Auto rejects start, reorder and new versions while retaining explicit Stop',
     () async {
       final calls = <String>[];
       final session = QueueSession(
@@ -139,6 +139,12 @@ void main() {
         session.action('/api/queue/reorder', {}),
         throwsStateError,
       );
+      for (final operation in ['revise', 'retry']) {
+        await expectLater(
+          session.action(start.replaceAll('start', operation), {'digest': 'version'}),
+          throwsStateError,
+        );
+      }
       await session.action(start.replaceAll('start', 'stop'), {
         'digest': 'version',
       });

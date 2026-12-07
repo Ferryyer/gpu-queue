@@ -97,6 +97,10 @@ dialog{max-height:calc(100dvh - 32px);overflow:auto;background:#fdfcf9}
 dialog p{font-size:14px;line-height:1.8}dialog pre{font-size:12px}
 .stop-actions{flex-wrap:wrap;align-items:center}.stop-actions .button{margin-top:0}
 #stop-dialog p{overflow-wrap:anywhere}
+#version-context{overflow-wrap:anywhere}
+.version-fields{border:0;padding:0;margin:0 0 16px;min-width:0;display:grid;gap:10px}
+.version-fields label:not([hidden]){display:grid;gap:4px}
+.version-fields input,.version-fields select,.version-fields textarea{width:100%;font:inherit;padding:6px}
 #stop-evidence{display:block;width:100%;box-sizing:border-box;margin:6px 0 14px;font:inherit;resize:vertical}
 #stop-error{color:#9d453a}
 .integration-flow{flex-wrap:wrap;font-size:12px}

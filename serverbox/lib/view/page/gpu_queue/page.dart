@@ -15,6 +15,7 @@ import 'package:server_box/data/res/store.dart';
 import 'package:server_box/data/ssh/terminal_source.dart';
 import 'package:server_box/view/page/gpu_queue/resource.dart';
 import 'package:server_box/view/page/gpu_queue/swipe_delete.dart';
+import 'package:server_box/view/page/gpu_queue/version_dialog.dart';
 import 'package:server_box/view/page/gpu_queue/workspace.dart';
 import 'package:server_box/view/page/server/detail/view.dart';
 import 'package:server_box/view/page/server/edit/edit.dart';
@@ -254,6 +255,57 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     } catch (e) {
       _message(e);
     }
+  }
+
+  Future<void> _editVersion(
+    BuildContext detailContext,
+    String service,
+    QueueSession queue,
+    Map<String, dynamic> task,
+    Map<String, Spi> servers,
+    QueueTaskAction action, {
+    required bool mobile,
+  }) async {
+    final destination = queue.identity();
+    final operation = action == QueueTaskAction.revise ? 'revise' : 'retry';
+    final id = await showDialog<String>(
+      context: detailContext,
+      barrierDismissible: false,
+      builder: (_) => QueueVersionDialog(
+        task: task,
+        action: action,
+        submit: (body) async {
+          if (destination != queue.identity()) {
+            throw StateError('服务器配置已变化，请重新确认');
+          }
+          final result = await queue.action(
+            '/api/tasks/${task['id']}/$operation',
+            body,
+          );
+          final created = result['created_task_id'];
+          if (created is! String || !queue.tasks.any((t) => t['id'] == created)) {
+            throw StateError('请刷新队列核对新版草稿');
+          }
+          return created;
+        },
+      ),
+    );
+    if (id == null || !mounted || !detailContext.mounted) return;
+    final created = queue.tasks.where((t) => t['id'] == id).firstOrNull;
+    if (created == null) return;
+    setState(() {
+      _selected = id;
+      _detailTab = 0;
+      if (!QueuePresentation.matches(created, _filter)) _filter = 'all';
+    });
+    if (mobile) {
+      unawaited(Navigator.of(detailContext).pushReplacement(
+        _mobileDetailRoute(service, queue, servers, id),
+      ));
+    }
+    _message(
+      action == QueueTaskAction.revise ? '已保存新版草稿，等待启动' : '已生成重试草稿，等待启动',
+    );
   }
 
   Future<void> _confirmControl(
@@ -996,17 +1048,23 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     });
     if (!wide) {
       Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => _MobileDetail(
-            queue: queue,
-            taskId: task['id'],
-            buildDetail: (t) =>
-                _detail(service, queue, t, servers, mobile: true),
-          ),
-        ),
+        _mobileDetailRoute(service, queue, servers, task['id'] as String),
       );
     }
   }
+
+  MaterialPageRoute<void> _mobileDetailRoute(
+    String service,
+    QueueSession queue,
+    Map<String, Spi> servers,
+    String taskId,
+  ) => MaterialPageRoute(
+    builder: (_) => _MobileDetail(
+      queue: queue,
+      taskId: taskId,
+      buildDetail: (task) => _detail(service, queue, task, servers, mobile: true),
+    ),
+  );
 
   Widget _detail(
     String service,
@@ -1064,6 +1122,18 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
               ? () => _start(queue, task)
               : null,
           QueueTaskAction.editMode: () => queue.setAuto(false),
+          for (final action in [QueueTaskAction.revise, QueueTaskAction.retry])
+            action: enabled && !queue.auto
+                ? () => _editVersion(
+                    context,
+                    service,
+                    queue,
+                    task,
+                    servers,
+                    action,
+                    mobile: mobile,
+                  )
+                : null,
           QueueTaskAction.withdrawDraft: confirm(
             QueueTaskAction.withdrawDraft.label,
           ),

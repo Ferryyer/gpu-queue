@@ -3,6 +3,8 @@ import 'package:server_box/core/gpu_queue/protocol.dart';
 enum QueueTaskAction {
   start('开始运行'),
   editMode('切回编辑模式'),
+  revise('编辑草稿'),
+  retry('基于此版重试'),
   withdrawDraft('撤回草稿'),
   removeFromQueue('移出队列'),
   moveUp('队列向前移动'),
@@ -437,6 +439,7 @@ abstract final class QueuePresentation {
     final latest = _text(task['latest_task_id']);
     final latestReady = _text(task['latest_ready_id']);
     const summary = QueueTaskAction.copySummary;
+    final retry = !auto && task['version_action'] == 'retry';
     if (reviewClosed(task)) {
       final successor = latestReady != task['id'] ? latestReady : null;
       return QueueTaskActionCardData(
@@ -444,7 +447,7 @@ abstract final class QueuePresentation {
         detail: nextAction(task),
         primary: successor == null ? null : QueueTaskAction.latestReady,
         versionId: successor,
-        secondary: [QueueTaskAction.logs, summary],
+        secondary: [if (retry) QueueTaskAction.retry, QueueTaskAction.logs, summary],
       );
     }
     switch (state) {
@@ -455,6 +458,7 @@ abstract final class QueuePresentation {
           primary: auto ? null : QueueTaskAction.start,
           secondary: [
             if (auto) QueueTaskAction.editMode,
+            if (!auto && task['version_action'] == 'revise') QueueTaskAction.revise,
             if (action == 'withdraw') QueueTaskAction.withdrawDraft,
           ],
         );
@@ -573,6 +577,7 @@ abstract final class QueuePresentation {
               : null,
           versionId: successor,
           secondary: [
+            if (retry) QueueTaskAction.retry,
             QueueTaskAction.copyError,
             if (action == 'close' && successor != null)
               QueueTaskAction.close,
@@ -599,7 +604,11 @@ abstract final class QueuePresentation {
       default:
         return QueueTaskActionCardData(
           conclusion: nextAction(task),
-          secondary: [if (action == 'close') QueueTaskAction.close, summary],
+          secondary: [
+            if (retry) QueueTaskAction.retry,
+            if (action == 'close') QueueTaskAction.close,
+            summary,
+          ],
         );
     }
   }

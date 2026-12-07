@@ -51,6 +51,158 @@ class TaskVersionTests(unittest.TestCase):
     def action(self, name, task):
         return getattr(self.control, name)(task['id'], task['digest'])
 
+    def derive(self, task, relation='revision', **overrides):
+        return self.control.derive(task['id'], task['digest'], relation, overrides)
+
+    def test_online_revision_preserves_fixed_snapshot_and_approval_boundary(self):
+        old = self.submit()
+        self.code.unlink()
+        self.project.rmdir()
+        options = {'title': '  Revised fixture  ', 'description': 'Changed metadata',
+                   'resources': {'gpus': 8, 'memory_gb': 12.5, 'estimated_hours': 2/60,
+                                 'type': '4090联网'}, 'runtime_limit_seconds': 64799}
+        result = self.derive(old, **options)
+        new = self.store.get(result['created_task_id'])
+        self.assertEqual(self.derive(old, **options), result)
+        self.assertEqual(result['revision'], 1)
+        self.assertNotEqual(old['doc']['submission_key'], new['doc']['submission_key'])
+        for field in ('project', 'steps', 'files', 'inputs', 'runner_sha256', 'runtimes'):
+            self.assertEqual(new['doc'][field], old['doc'][field])
+        self.assertEqual(new['doc']['title'], 'Revised fixture')
+        self.assertEqual(new['doc']['resources'], options['resources'])
+        self.assertEqual(new['doc']['runtime_limit_seconds'], 64799)
+        self.assertEqual((self.folder(new) / 'code/sample.py').read_bytes(),
+                         (self.folder(old) / 'code/sample.py').read_bytes())
+        views = self.tasks()
+        self.assertEqual(views[old['id']]['state'], 'superseded')
+        self.assertEqual(views[new['id']]['version_action'], 'revise')
+        self.assertEqual(views[new['id']]['state'], 'ready')
+        self.assertIsNone(views[new['id']]['approved_at'])
+        self.assertIsNone(views[new['id']]['claimed_at'])
+        self.assertEqual(list((self.folder(new) / 'run').iterdir()), [])
+        with self.assertRaises(ControlError):
+            self.action('start', old)
+        with self.assertRaises(ControlError):
+            self.control.start(new['id'], old['digest'])
+        self.action('start', new)
+        self.assertEqual(self.derive(old, **options)['created_task_id'], new['id'])
+
+    def test_online_override_validation_rejects_execution_fields_and_invalid_values(self):
+        old = self.submit()
+        invalid = [
+            {'steps': []}, {'argv': []}, {'project': '/fixture'}, {'files': {}},
+            {'inputs': []}, {'code_files': []}, {'submission_key': 'fixture'},
+            {'resources': {'argv': []}}, {'resources': []}, {'resources': {'gpus': 9}},
+            {'resources': {'gpus': 0}}, {'resources': {'gpus': True}}, {'resources': {'gpus': 2.5}},
+            {'resources': {'memory_gb': float('nan')}}, {'resources': {'memory_gb': True}},
+            {'resources': {'memory_gb': float('inf')}}, {'resources': {'memory_gb': 0}},
+            {'resources': {'estimated_hours': 0.01}}, {'resources': {'estimated_hours': 18}},
+            {'resources': {'type': 'unknown'}}, {'title': ' '}, {'title': 'x' * 161},
+            {'description': '\0'}, {'runtime_limit_seconds': 64800},
+            {'runtime_limit_seconds': False}, {'runtime_limit_seconds': -1},
+        ]
+        for overrides in invalid:
+            with self.subTest(overrides=overrides), self.assertRaises(ControlError) as error:
+                self.derive(old, **overrides)
+            self.assertEqual(error.exception.status, 400)
+        with self.assertRaises(ControlError) as error:
+            self.control.derive(old['id'], '0'*64, 'revision', {})
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(self.tasks()[old['id']]['state'], 'ready')
+        self.assertEqual(len(self.store.tasks()), 1)
+
+    def test_online_hard_limit_respects_cpu_cleanup_and_fixed_inputs(self):
+        self.manifest['steps'][0]['outputs'] = ['{outputs}/fixture.txt']
+        self.manifest['steps'].append({'executor': 'cpu', 'argv': ['/usr/bin/python3', '{code}/sample.py']})
+        cpu = self.submit()
+        self.assertFalse(self.tasks()[cpu['id']]['runtime_limit_editable'])
+        with self.assertRaisesRegex(ControlError, 'CPU'):
+            self.derive(cpu, runtime_limit_seconds=10)
+        self.manifest['steps'].pop()
+        fixed = self.project / 'data.txt'
+        fixed.write_text('fixture')
+        self.manifest.update(schema_version=3, runtime_limit_seconds=10, inputs=[str(fixed)])
+        self.manifest['steps'][0]['argv'].append('{input:1}')
+        parent = self.submit()
+        with self.assertRaisesRegex(ControlError, '保留运行硬时限'):
+            self.derive(parent, runtime_limit_seconds=None)
+        fixed.write_text('changed')
+        with self.assertRaisesRegex(ControlError, '固定输入'):
+            self.derive(parent, title='Still a draft')
+
+    def test_online_copy_rejects_corrupt_code_runner_and_manifest(self):
+        old = self.submit()
+        for name in ('code/sample.py', 'runner.py', 'manifest.json'):
+            path = self.folder(old) / name
+            original = path.read_bytes()
+            path.chmod(0o600)
+            with self.subTest(name=name):
+                try:
+                    path.write_bytes(b'corrupted fixture')
+                    with self.assertRaises(ControlError):
+                        self.derive(old)
+                finally:
+                    path.write_bytes(original)
+            self.assertEqual(list(self.folder(old).parent.iterdir()), [self.folder(old)])
+        self.assertEqual(self.tasks()[old['id']]['state'], 'ready')
+
+    def test_online_retry_requires_terminal_evidence_and_creates_an_unapproved_draft(self):
+        for state in ('completed', 'failed', 'interrupted', 'stopped', 'cancelled', 'blocked'):
+            with self.subTest(state=state):
+                self.manifest['title'] = 'Synthetic ' + state
+                old = self.submit()
+                old['public']['state'] = state
+                if state == 'failed':
+                    old['internal'].update(dispatch='unknown', job_uuid='fixture-job')
+                self.store.save(old)
+                if state in {'completed', 'failed', 'blocked'}:
+                    with self.assertRaises(ControlError):
+                        self.derive(old, 'retry')
+                    if state == 'completed':
+                        continue
+                    if state == 'failed':
+                        old['internal'].update(dispatch='submitted', terminal_reconciled=True)
+                        self.store.save(old)
+                    else:
+                        self.control.confirm_action(old['id'], old['digest'], 'close',
+                                                    self.confirmation(old), 'Synthetic evidence')
+                result = self.derive(old, 'retry')
+                new = self.tasks()[result['created_task_id']]
+                self.assertEqual(self.derive(old, 'retry')['created_task_id'], new['id'])
+                self.assertEqual(new['previous_task_id'], old['id'])
+                self.assertEqual(new['version_relation'], 'retry')
+                self.assertEqual(new['state'], 'ready')
+                self.assertIsNone(new['approved_at'])
+                self.assertIsNone(new['claimed_at'])
+                with self.assertRaises(ControlError):
+                    self.derive(old, 'retry', title='Another retry')
+
+    def test_concurrent_online_versions_converge_or_conflict(self):
+        for titles in [('One draft', 'One draft'), ('First edit', 'Second edit')]:
+            with self.subTest(titles=titles):
+                self.manifest['title'] = titles[0]
+                old = self.submit()
+                gate = Barrier(2)
+                copy = shutil.copy2
+
+                def pause_copy(source, target):
+                    if source == self.folder(old) / 'code/sample.py':
+                        gate.wait(timeout=10)
+                    return copy(source, target)
+
+                def revise(title):
+                    try:
+                        return self.derive(old, title=title)['created_task_id']
+                    except ControlError as error:
+                        self.assertEqual(error.status, 409)
+                        return None
+
+                with patch('gpuqueue.core.shutil.copy2', side_effect=pause_copy), ThreadPoolExecutor(max_workers=2) as pool:
+                    first, second = pool.map(revise, titles)
+                self.assertEqual(first == second, titles[0] == titles[1])
+                self.assertEqual(self.tasks()[old['id']]['successor_task_id'], first or second)
+                self.assertFalse(list(self.folder(old).parent.glob('.prepare-*')))
+
     def confirmation(self, task):
         return self.tasks()[task['id']]['control_action']['token']
 

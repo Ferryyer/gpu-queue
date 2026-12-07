@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import sys
 import tempfile
 
 from .task_status import PREPARATION_PASSED
@@ -96,6 +97,32 @@ def validate_step_paths(argv, cwd, project, files, source_paths, index):
                     lexical.is_relative_to(project) and str(lexical.relative_to(project)) in files):
                 raise ValueError('运行代码请引用 {code}/文件，避免执行 Agent 后续修改的源文件')
 
+def manifest_string(value, field):
+    if not isinstance(value, str) or '\x00' in value:
+        raise ValueError(f'{field} 必须是不含 NUL 的字符串')
+    return value
+
+def manifest_title(value):
+    title = manifest_string(value, 'title').strip()
+    if not title or len(title) > 160:
+        raise ValueError('title 必填，最长 160 字符')
+    return title
+
+def validate_resources(resources, max_gpus):
+    if type(resources['gpus']) is not int or not 1 <= resources['gpus'] <= max_gpus:
+        raise ValueError(f'单个任务可指定 1–{max_gpus} 张 GPU')
+    if resources['type'] not in ['H卡离线', '4090联网']:
+        raise ValueError('未知资源类型')
+    if type(resources['estimated_hours']) not in (int, float) or not 2/60 <= resources['estimated_hours'] < 18:
+        raise ValueError('预计时长是规划值，须至少 2 分钟且短于 18 小时')
+    memory = resources['memory_gb']
+    if memory is not None and (type(memory) not in (int, float) or not 0 < memory <= sys.float_info.max / 1_000_000_000):
+        raise ValueError('memory_gb 为每卡显存需求的有限正数，未知时留空并保持串行')
+
+def validate_runtime_limit(value):
+    if type(value) is not int or not 1 <= value < 18*3600:
+        raise ValueError('runtime_limit_seconds 必须是正整数且短于 18 小时')
+
 def normalize(manifest, source='Codex'):
     from .runner import input_index
 
@@ -107,21 +134,15 @@ def normalize(manifest, source='Codex'):
         # Older clients ignore unrecognized fields in version 1 manifests.
         raise ValueError('包含 smoke 的任务文件必须使用 schema_version=2')
 
-    def string(value, field):
-        if not isinstance(value, str) or '\x00' in value:
-            raise ValueError(f'{field} 必须是不含 NUL 的字符串')
-        return value
-
-    title = string(manifest.get('title', ''), 'title').strip()
+    string = manifest_string
+    title = manifest_title(manifest.get('title', ''))
     description = string(manifest.get('description', ''), 'description')
     submission_key = string(manifest.get('submission_key', ''), 'submission_key')
     runtime_limit = manifest.get('runtime_limit_seconds')
-    if version == 3 and (type(runtime_limit) is not int or not 1 <= runtime_limit < 18*3600):
-        raise ValueError('runtime_limit_seconds 必须是正整数且短于 18 小时')
+    if version == 3:
+        validate_runtime_limit(runtime_limit)
     if version < 3 and 'runtime_limit_seconds' in manifest:
         raise ValueError('运行硬时限需要 schema_version=3')
-    if not title or len(title) > 160:
-        raise ValueError('title 必填，最长 160 字符')
     if not isinstance(manifest.get('project'), str) or not Path(manifest['project']).is_absolute():
         raise ValueError('project 必须是本人 HOME 内的项目绝对路径')
     project = private_path(manifest['project'], directory=True)
@@ -130,15 +151,7 @@ def normalize(manifest, source='Codex'):
     resources.setdefault('type', 'H卡离线')
     resources.setdefault('estimated_hours', 17)
     resources.setdefault('memory_gb', None)
-    if type(resources['gpus']) is not int or not 1 <= resources['gpus'] <= 4:
-        raise ValueError('单个任务申请 1–4 张 GPU')
-    if resources['type'] not in ['H卡离线', '4090联网']:
-        raise ValueError('未知资源类型')
-    if type(resources['estimated_hours']) not in (int, float) or not 2/60 <= resources['estimated_hours'] < 18:
-        raise ValueError('预计时长是规划值，须至少 2 分钟且短于 18 小时')
-    memory = resources['memory_gb']
-    if memory is not None and (not isinstance(memory, (int, float)) or memory <= 0):
-        raise ValueError('memory_gb 为每卡显存需求的正数，未知时留空并保持串行')
+    validate_resources(resources, max_gpus=4)
     code_files = manifest.get('code_files')
     if not isinstance(code_files, list) or not code_files:
         raise ValueError('code_files 必须列出要固定版本的代码和配置文件或子目录')
@@ -249,6 +262,41 @@ def normalize(manifest, source='Codex'):
     digest = document_digest(document)
     return document, digest
 
+def version_document(parent, relation, overrides):
+    from .runner import input_index
+
+    if overrides.keys() - {'title', 'description', 'resources', 'runtime_limit_seconds'}:
+        raise ValueError('只能修改标题、说明、资源和运行硬时限')
+    resources = overrides.get('resources', {})
+    if not isinstance(resources, dict) or resources.keys() - {'gpus', 'memory_gb', 'estimated_hours', 'type'}:
+        raise ValueError('只能修改卡数、每卡显存、预计时长和资源类型')
+
+    doc = dict(parent['doc'])
+    doc['title'] = manifest_title(overrides.get('title', doc['title']))
+    doc['description'] = manifest_string(overrides.get('description', doc['description']), 'description')
+    doc['resources'] = {**doc['resources'], **resources}
+    validate_resources(doc['resources'], max_gpus=8)
+    if 'runtime_limit_seconds' in overrides:
+        limit = overrides['runtime_limit_seconds']
+        if limit is not None:
+            validate_runtime_limit(limit)
+            if any(step.get('executor') == 'cpu' for step in doc['steps']):
+                raise ValueError('包含 CPU 收尾步骤的任务不能设置运行硬时限')
+            doc.update(schema_version=3, runtime_limit_seconds=limit)
+        elif 'runtime_limit_seconds' in doc:
+            if any('weight_input' in step or any(input_index(arg) is not None for arg in step['argv'][1:])
+                   for step in doc['steps']):
+                raise ValueError('使用独立只读输入参数的任务需要保留运行硬时限')
+            doc.pop('runtime_limit_seconds')
+            doc['schema_version'] = 2
+    doc['version_parent'] = {'id': parent['id'], 'relation': relation}
+    # Identical requests against the same parent converge, including an
+    # unmodified retry. Different edits still compete for its single successor.
+    doc['submission_key'] = 'online-' + document_digest({
+        'parent_digest': parent['digest'], 'doc': doc,
+    })
+    return doc
+
 class Store:
     def __init__(self, root=DEFAULT_ROOT):
         self.root = Path(root)
@@ -289,8 +337,7 @@ class Store:
         with contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=30)) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute('BEGIN')
-            tasks = [cls.decode(row, include_doc=False) for row in
-                     connection.execute('SELECT id,digest,public,internal FROM tasks ORDER BY rowid')]
+            tasks = list(cls.view_snapshots(connection, include_deleted=True))
             tables = {row['name'] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             heartbeat = Control.read_heartbeat(connection) if 'queue_meta' in tables else None
             views = {task['id']: task for task in Control.task_views(
@@ -305,6 +352,21 @@ class Store:
     def decode(row, *, include_doc=True):
         fields = ('doc', 'public', 'internal') if include_doc else ('public', 'internal')
         return {'id': row['id'], 'digest': row['digest'], **{key: json.loads(row[key]) for key in fields}}
+
+    @classmethod
+    def view_snapshots(cls, connection, *, include_deleted):
+        visible = '' if include_deleted else (
+            ' WHERE NOT EXISTS (SELECT 1 FROM task_deletions WHERE task_deletions.id=tasks.id)')
+        rows = connection.execute("""SELECT id,digest,public,internal,
+            json_extract(doc, '$.runtime_limit_seconds') AS runtime_limit_seconds,
+            EXISTS (SELECT 1 FROM json_each(doc, '$.steps')
+                    WHERE json_extract(value, '$.executor') = 'cpu') AS has_cpu_cleanup
+            FROM tasks"""+visible+' ORDER BY rowid')
+        for row in rows:
+            yield cls.decode(row, include_doc=False) | {
+                'runtime_limit_seconds': row['runtime_limit_seconds'],
+                'has_cpu_cleanup': row['has_cpu_cleanup'],
+            }
 
     def save(self, task):
         with self.connect() as connection:
@@ -328,7 +390,7 @@ class Store:
             row = connection.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
             return json.loads(row[0]) if row else None
 
-    def _submitted_task(self, connection, task_id, digest):
+    def _submitted_task(self, connection, task_id, digest, *, replay=False):
         # Called inside a write transaction so deletion cannot commit between
         # checking the tombstone and deciding whether submission succeeded.
         row = connection.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
@@ -340,6 +402,8 @@ class Store:
         if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_deletions'").fetchone():
             if connection.execute('SELECT 1 FROM task_deletions WHERE id=?', (task_id,)).fetchone():
                 raise ValueError('这一版任务已删除，请修改 submission_key 或清单内容后重新提交')
+        if replay:
+            return self.decode(row)
         successor = connection.execute('SELECT id FROM task_versions WHERE previous_id=?', (task_id,)).fetchone()
         if successor:
             raise ValueError(f'这一版已有后续版本，请用 gpuq status {task_id} 查看版本记录')
@@ -374,35 +438,61 @@ class Store:
     def submit(self, manifest, source='Codex', *, replaces=None, retry_of=None):
         if replaces is not None and retry_of is not None:
             raise ValueError('--replaces 与 --retry-of 只能指定一个')
-        doc, digest = normalize(manifest, source)
+        doc, _ = normalize(manifest, source)
         previous_id = replaces if replaces is not None else retry_of
+        control = None
         if previous_id is not None:
             from .control import Control
             control = Control(self)
             relation = 'revision' if replaces is not None else 'retry'
             doc['version_parent'] = {'id': previous_id, 'relation': relation}
-            digest = document_digest(doc)
+        return self._submit_document(doc, source, control)
+
+    def derive(self, control, parent, relation, overrides):
+        if document_digest(parent['doc']) != parent['digest']:
+            raise ValueError('原任务清单与固定版本不匹配')
+        doc = version_document(parent, relation, overrides)
+        return self._submit_document(doc, parent['public']['agent'], control, parent=parent)
+
+    def _submit_document(self, doc, source, control, *, parent=None):
+        version = doc.get('version_parent', {})
+        previous_id = version.get('id')
+        relation = version.get('relation')
+        digest = document_digest(doc)
         task_id = 'GQ-' + digest[:16]
+
+        def existing_or_check(connection):
+            if parent is not None:
+                control.check_version_digest(connection, previous_id, parent['digest'])
+            existing = self._submitted_task(connection, task_id, digest, replay=parent is not None)
+            if not existing and previous_id is not None:
+                control.check_version_parent(connection, previous_id, relation, online=parent is not None)
+            return existing
+
         with self.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
-            existing = self._submitted_task(connection, task_id, digest)
+            existing = existing_or_check(connection)
             if existing:
                 return existing, False
-            if previous_id is not None:
-                control.check_version_parent(connection, previous_id, relation)
         folder = self.root / 'tasks' / task_id
         folder.parent.mkdir(exist_ok=True, mode=0o700)
         staging = Path(tempfile.mkdtemp(dir=folder.parent, prefix='.prepare-'))
         try:
+            runner = Path(__file__).with_name('runner.py')
+            code = Path(doc['project'])
+            if parent is not None:
+                from .runner import verify_input
+                snapshot = folder.parent.resolve() / previous_id
+                self._check_source_snapshot(snapshot, parent['digest'])
+                for item in doc['inputs'] + doc['runtimes']:
+                    try:
+                        verify_input(item)
+                    except (OSError, ValueError):
+                        raise ValueError('固定输入或运行时已变化，请通过 CLI 重新准备任务') from None
+                runner, code = snapshot / 'runner.py', snapshot / 'code'
             for relative, expected in doc['files'].items():
-                target = staging / 'code' / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(Path(doc['project']) / relative, target)
-                if sha(target) != expected:
-                    raise ValueError('复制期间源代码发生变化，请重新准备后提交')
-                target.chmod(0o400)
-            shutil.copy2(Path(__file__).with_name('runner.py'), staging / 'runner.py')
-            (staging / 'runner.py').chmod(0o400)
+                self._copy_snapshot_file(code / relative, staging / 'code' / relative, expected, fixed=parent is not None)
+            self._copy_snapshot_file(runner, staging / 'runner.py', doc['runner_sha256'], fixed=parent is not None)
             atomic_json(staging / 'manifest.json', {'digest': digest, 'doc': doc})
             (staging / 'outputs').mkdir(mode=0o700)
             (staging / 'run').mkdir(mode=0o700)
@@ -411,16 +501,15 @@ class Store:
             internal = {'approved_at': None, 'position': 0, 'request_uuid': None, 'job_uuid': None, 'dispatch': None}
             with self.connect() as connection:
                 connection.execute('BEGIN IMMEDIATE')
-                existing = self._submitted_task(connection, task_id, digest)
+                existing = existing_or_check(connection)
                 if existing:
                     return existing, False
                 if previous_id is not None:
-                    # Recheck approval after copying. A losing revision never
-                    # installs a snapshot or retires the old task.
-                    control.check_version_parent(connection, previous_id, relation)
                     reuse_folder = self._install_snapshot(staging, folder)
                 if reuse_folder:
                     self._check_orphan_snapshot(folder, digest)
+                    if parent is not None:
+                        self._check_staged_snapshot(folder, staging)
                 connection.execute('INSERT INTO tasks VALUES (?,?,?,?,?)',
                                    (task_id, digest, canonical(doc), canonical(public), canonical(internal)))
                 if previous_id is not None:
@@ -430,3 +519,43 @@ class Store:
                 return {'id': task_id, 'digest': digest, 'doc': doc, 'public': public, 'internal': internal}, True
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+
+    @staticmethod
+    def _check_source_snapshot(snapshot, digest):
+        manifest = snapshot / 'manifest.json'
+        try:
+            if manifest.resolve() != manifest or not manifest.is_file():
+                raise ValueError
+            plan = read_json(manifest)
+            if plan.get('digest') != digest or document_digest(plan.get('doc')) != digest:
+                raise ValueError
+        except (OSError, ValueError, AttributeError, RuntimeError):
+            raise ValueError('原任务快照清单缺失或已变化') from None
+
+    @staticmethod
+    def _copy_snapshot_file(source, target, expected, *, fixed):
+        if fixed and (source.resolve() != source or not source.is_file()):
+            raise ValueError('原任务快照文件缺失或已变化')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        if sha(target) != expected:
+            raise ValueError('代码或运行器快照校验失败，请重新准备任务')
+        target.chmod(0o400)
+
+    @staticmethod
+    def _check_staged_snapshot(folder, staging):
+        # A prior process may have installed this deterministic ID before its
+        # database transaction committed. Check all entries before adopting it.
+        paths = {p.relative_to(staging) for p in staging.rglob('*')}
+        message = '已有任务目录与固定快照不一致'
+        if folder.is_symlink() or paths != {p.relative_to(folder) for p in folder.rglob('*')}:
+            raise ValueError(message)
+        for path in paths:
+            target = folder / path
+            if target.is_symlink():
+                raise ValueError(message)
+            if (staging / path).is_dir():
+                if not target.is_dir():
+                    raise ValueError(message)
+            elif not target.is_file() or sha(target) != sha(staging / path):
+                raise ValueError(message)
