@@ -230,6 +230,7 @@ class HandoffTests(unittest.TestCase):
     def test_previously_confirmed_legacy_stop_recovers_missing_return(self):
         self.check_legacy_stop_allows_reuse(already_confirmed=True)
 
+    @unittest.skipUnless(Path('/proc/self/status').is_file(), 'Linux procfs unavailable')
     def test_cpu_pack_allows_next_approved_gpu_job_during_local_pack(self):
         first, second = self.task('First', cpu=True), self.task('Second', approve=False)
         self.service.tick()
@@ -261,6 +262,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual((folder/'outputs/package.txt').read_text(), 'package')
         self.assertEqual(read_json(folder/'run/cpu-status.json')['steps'][-1]['state'], 'completed')
 
+    @unittest.skipUnless(Path('/proc/self/status').is_file(), 'Linux procfs unavailable')
     def test_changed_shared_output_blocks_handoff(self):
         first, second = self.task('First', cpu=True), self.task('Second')
         self.service.tick()
