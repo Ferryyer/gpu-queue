@@ -49,6 +49,15 @@ class ServerRefreshScheduler {
     return Future.wait(futures);
   }
 
+  /// Supersedes a refresh whose caller has already invalidated its connection.
+  /// A new poll can queue immediately, including when an old dial is timing out.
+  void cancel(String serverId) {
+    final job = _jobs.remove(serverId);
+    if (job == null) return;
+    _pending.remove(job);
+    job.complete();
+  }
+
   void _drain() {
     while (_active < maxConcurrent && _pending.isNotEmpty) {
       final job = _pending.removeFirst();
@@ -59,10 +68,10 @@ class ServerRefreshScheduler {
 
   Future<void> _run(_ServerRefreshJob job) async {
     try {
-      await _refresh(job.serverId);
-      job.complete();
+      await Future.any<void>([_refresh(job.serverId), job.future]);
+      if (!job.isComplete) job.complete();
     } catch (error, stackTrace) {
-      job.completeError(error, stackTrace);
+      if (!job.isComplete) job.completeError(error, stackTrace);
     } finally {
       _active--;
       if (identical(_jobs[job.serverId], job)) {
@@ -80,6 +89,7 @@ class _ServerRefreshJob {
   final Completer<void> _completer = Completer<void>();
 
   Future<void> get future => _completer.future;
+  bool get isComplete => _completer.isCompleted;
 
   void complete() => _completer.complete();
 

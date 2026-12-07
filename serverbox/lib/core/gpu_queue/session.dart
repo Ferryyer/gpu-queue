@@ -18,8 +18,9 @@ class QueueSession extends ChangeNotifier {
     required this.identity,
     this.auto = false,
     required this.saveAuto,
+    bool transportAvailable = true,
     bool poll = true,
-  }) {
+  }) : _transportAvailable = transportAvailable {
     if (poll) {
       _timer = Timer.periodic(const Duration(seconds: 5), (_) => refresh());
       scheduleMicrotask(refresh);
@@ -31,6 +32,9 @@ class QueueSession extends ChangeNotifier {
   Timer? _timer;
   String? _snapshotIdentity;
   bool _disposed = false;
+  bool _transportAvailable;
+  bool _refreshAfterRecovery = false;
+  int _transportGeneration = 0;
   bool loading = false, acting = false, connected = false, auto;
   String? error;
   DateTime? sampledAt;
@@ -67,7 +71,8 @@ class QueueSession extends ChangeNotifier {
   }
 
   Future<void> refresh({bool connect = false}) async {
-    if (_disposed || loading || acting) return;
+    if (_disposed || !_transportAvailable || loading || acting) return;
+    final generation = _transportGeneration;
     loading = true;
     _notify();
     try {
@@ -76,7 +81,7 @@ class QueueSession extends ChangeNotifier {
         null,
         connect ? QueueConnection.interactive : QueueConnection.automatic,
       );
-      if (_disposed) return;
+      if (_disposed || generation != _transportGeneration) return;
       _validateSnapshot(data);
       snapshot = data;
       _snapshotIdentity = identity();
@@ -88,13 +93,31 @@ class QueueSession extends ChangeNotifier {
         unawaited(diagnose());
       }
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || generation != _transportGeneration) return;
       connected = false;
       error = e.toString();
     } finally {
       loading = false;
       _notify();
+      _refreshRecoveredTransport();
     }
+  }
+
+  void transportChanged({required bool available}) {
+    _transportGeneration++;
+    _transportAvailable = available;
+    _refreshAfterRecovery = available;
+    connected = false;
+    _notify();
+    // The server status poll can begin preparing its replacement SSH client
+    // before the task page also asks for status.
+    scheduleMicrotask(_refreshRecoveredTransport);
+  }
+
+  void _refreshRecoveredTransport() {
+    if (_disposed || !_refreshAfterRecovery || loading || acting) return;
+    _refreshAfterRecovery = false;
+    unawaited(refresh());
   }
 
   static void _validateSnapshot(Map<String, dynamic> data) {
@@ -164,6 +187,7 @@ class QueueSession extends ChangeNotifier {
     } finally {
       acting = false;
       _notify();
+      _refreshRecoveredTransport();
     }
   }
 

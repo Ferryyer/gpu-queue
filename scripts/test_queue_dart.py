@@ -24,7 +24,7 @@ def main():
         if args.ssh_bundle:
             ui += f'  archive: ^4.3.0\n  crypto: ^3.0.0\n  path: ^1.9.1\n  pointycastle: ^4.0.0\n  pinenacl: ^0.6.0\n  dartssh2:\n    path: "{ROOT / "serverbox/packages/dartssh2"}"\n'
         (harness/'pubspec.yaml').write_text("name: queue_protocol_checks\nenvironment:\n  sdk: '>=3.11.0 <4.0.0'\ndependencies:\n  flutter:\n    sdk: flutter\n  logging: ^1.3.0\n"+ui+"dev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n  uses-material-design: true\n")
-        names = ['queue_protocol_test.dart', 'queue_session_test.dart', 'queue_presentation_test.dart', 'mac_update_release_test.dart', 'mac_update_bridge_test.dart', 'local_calendar_test.dart', 'result_preview_test.dart']
+        names = ['queue_protocol_test.dart', 'queue_session_test.dart', 'queue_presentation_test.dart', 'mac_update_release_test.dart', 'mac_update_bridge_test.dart', 'local_calendar_test.dart', 'result_preview_test.dart', 'system_power_test.dart']
         if args.widgets:
             names += ['queue_resource_widget_test.dart', 'queue_workspace_widget_test.dart', 'feishu_task_widget_test.dart', 'overview_layout_test.dart']
         for name in names:
@@ -32,6 +32,8 @@ def main():
             (harness/'test'/name).write_text(source)
         name = 'path_resolver_test.dart'
         (harness/'test'/name).write_text((ROOT/'serverbox/test/unit/file'/name).read_text())
+        name = 'server_refresh_scheduler_test.dart'
+        (harness/'test'/name).write_text((ROOT/'serverbox/test/unit/server'/name).read_text())
         if args.ssh_bundle:
             for name in ['client_bundle_test.dart', 'device_login_test.dart', 'device_lease_test.dart']:
                 source = (ROOT/'serverbox/test/unit/ssh'/name).read_text()

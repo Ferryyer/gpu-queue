@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter_riverpod/flutter_riverpod.dart'
+    show Notifier, NotifierProvider;
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:server_box/core/llm/scope.dart';
@@ -9,10 +12,12 @@ import 'package:server_box/core/service/scoped_token.dart';
 import 'package:server_box/core/service/watch_sync.dart';
 import 'package:server_box/core/service/widget_sync.dart';
 import 'package:server_box/core/sync.dart';
+import 'package:server_box/core/system_power.dart';
 import 'package:server_box/core/utils/refresh_interval.dart';
 import 'package:server_box/core/utils/server.dart';
 import 'package:server_box/core/utils/sudo_password.dart';
 import 'package:server_box/data/model/app/error.dart';
+import 'package:server_box/data/model/server/connect_credential.dart';
 import 'package:server_box/data/model/server/server.dart';
 import 'package:server_box/data/model/server/server_private_info.dart';
 import 'package:server_box/data/provider/port_forward_provider.dart';
@@ -27,6 +32,32 @@ import 'package:server_box/data/store/entity_store.dart';
 
 part 'all.freezed.dart';
 part 'all.g.dart';
+
+final systemPowerProvider =
+    NotifierProvider<SystemPowerNotifier, SystemPowerState>(
+      SystemPowerNotifier.new,
+    );
+
+class SystemPowerNotifier extends Notifier<SystemPowerState> {
+  @override
+  SystemPowerState build() => SystemPowerState(online: !Platform.isMacOS);
+
+  void update(SystemPowerState next) => state = next;
+}
+
+bool serverNeedsNetwork(Spi spi) {
+  if (spi.local) return false;
+  bool loopback(String host) =>
+      host.toLowerCase() == 'localhost' ||
+      (InternetAddress.tryParse(host)?.isLoopback ?? false);
+  final ssh = spi.sshOn;
+  final monitor = spi.monitorOn;
+  return (ssh != null &&
+          (ssh.proxyCommand != null ||
+              spi.resolvedJumpIds.isNotEmpty ||
+              !loopback(ssh.ip))) ||
+      (monitor != null && !loopback(Uri.tryParse(monitor.addr)?.host ?? ''));
+}
 
 @freezed
 abstract class ServersState with _$ServersState {
@@ -49,9 +80,37 @@ class ServersNotifier extends _$ServersNotifier {
   ServerRefreshScheduler get _refreshes =>
       _refreshScheduler ??= ServerRefreshScheduler(
         maxConcurrent: _maxConcurrentRefreshes,
-        refresh: (serverId) =>
-            ref.read(serverProvider(serverId).notifier).refresh(),
+        refresh: (serverId) async {
+          if (!state.servers.containsKey(serverId) ||
+              state.manualDisconnectedIds.contains(serverId)) {
+            return;
+          }
+          await ref.read(serverProvider(serverId).notifier).refresh();
+        },
       );
+
+  void applySystemPowerState(SystemPowerState next) {
+    final previous = ref.read(systemPowerProvider);
+    for (final spi in state.servers.values) {
+      final provider = serverProvider(spi.id);
+      if (!ref.exists(provider)) continue;
+      final needsNetwork = serverNeedsNetwork(spi);
+      final server = ref.read(provider.notifier);
+      if ((next.sleeping && !previous.sleeping && !spi.local) ||
+          (previous.online && !previous.sleeping && needsNetwork)) {
+        server.retireNetworkConnection();
+        _refreshScheduler?.cancel(spi.id);
+      }
+      if (next.allowsPolling(needsNetwork: needsNetwork) &&
+          (needsNetwork || previous.sleeping) &&
+          spi.autoConnect &&
+          !state.manualDisconnectedIds.contains(spi.id)) {
+        server.resetNetworkRetries();
+      }
+    }
+    // Queue sessions observe this after the old clients have been retired.
+    ref.read(systemPowerProvider.notifier).update(next);
+  }
 
   Future<T> _mutate<T>(Future<T> Function() action) async {
     final previous = _mutationTail;
@@ -184,21 +243,27 @@ class ServersNotifier extends _$ServersNotifier {
     }
 
     final serversToRefresh = <MapEntry<String, Spi>>[];
+    final power = ref.read(systemPowerProvider);
 
     for (final entry in state.servers.entries) {
       final serverId = entry.key;
       final spi = entry.value;
 
       if (state.manualDisconnectedIds.contains(serverId)) continue;
+      if (!power.allowsPolling(needsNetwork: serverNeedsNetwork(spi))) {
+        continue;
+      }
 
       final serverState = ref.read(serverProvider(serverId));
 
       final error = serverState.status.err;
-      if (error is SSHErr &&
-          (error.type == SSHErrType.interactiveAuth ||
-              (!onlyFailed &&
-                  serverState.conn == ServerConn.failed &&
-                  error.type == SSHErrType.auth))) {
+      if (error is SSHErr && error.type == SSHErrType.interactiveAuth) {
+        continue;
+      }
+      if (!onlyFailed &&
+          ServerConnectCredential.fromSpi(spi) is ServerConnectCredentialSsh &&
+          ref.read(serverProvider(serverId).notifier).automaticSshBlock !=
+              null) {
         continue;
       }
 

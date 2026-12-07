@@ -1,8 +1,11 @@
 import Cocoa
 import FlutterMacOS
+import Network
 
 @main
 class AppDelegate: FlutterAppDelegate {
+  private var powerMonitor: SystemPowerMonitor?
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     return true
   }
@@ -36,6 +39,8 @@ class AppDelegate: FlutterAppDelegate {
     }
 
     if let controller = mainFlutterWindow?.contentViewController as? FlutterViewController {
+      powerMonitor = SystemPowerMonitor(channel: FlutterMethodChannel(
+        name: "work.inspirequeue/system-power", binaryMessenger: controller.engine.binaryMessenger))
       let updateChannel = FlutterMethodChannel(
         name: "work.gpuqueue/update", binaryMessenger: controller.engine.binaryMessenger)
       updateChannel.setMethodCallHandler { call, result in
@@ -147,6 +152,111 @@ class AppDelegate: FlutterAppDelegate {
       }
     }
     super.applicationDidFinishLaunching(notification)
+  }
+}
+
+private final class SystemPowerMonitor {
+  private let channel: FlutterMethodChannel
+  private var observers: [NSObjectProtocol] = []
+  private var monitor: NWPathMonitor?
+  private var observedPath: NWPath?
+  private var publishedPath: NWPath?
+  private var pendingOnline: DispatchWorkItem?
+  private var sleeping = false
+  private var online = false
+  private var revision = 0
+
+  private var snapshot: [String: Any] {
+    ["sleeping": sleeping, "online": online, "revision": revision]
+  }
+
+  init(channel: FlutterMethodChannel) {
+    self.channel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "getState" else { result(FlutterMethodNotImplemented); return }
+      result(self?.snapshot)
+    }
+    let center = NSWorkspace.shared.notificationCenter
+    observers = [
+      center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) {
+        [weak self] _ in self?.willSleep()
+      },
+      center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) {
+        [weak self] _ in self?.didWake()
+      },
+    ]
+    startNetworkMonitor()
+  }
+
+  deinit {
+    stopNetworkMonitor()
+    for observer in observers {
+      NSWorkspace.shared.notificationCenter.removeObserver(observer)
+    }
+    channel.setMethodCallHandler(nil)
+  }
+
+  private func publish(_ event: String) {
+    revision += 1
+    channel.invokeMethod(event, arguments: snapshot)
+  }
+
+  private func willSleep() {
+    stopNetworkMonitor()
+    sleeping = true
+    publish("willSleep")
+  }
+
+  private func didWake() {
+    // Wait for a fresh path after wake, even if the previous path was online.
+    stopNetworkMonitor()
+    sleeping = false
+    publish("didWake")
+    startNetworkMonitor()
+  }
+
+  private func startNetworkMonitor() {
+    let monitor = NWPathMonitor()
+    self.monitor = monitor
+    monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+      guard let self, let monitor, self.monitor === monitor else { return }
+      self.pathChanged(path)
+    }
+    monitor.start(queue: .main)
+  }
+
+  private func stopNetworkMonitor() {
+    monitor?.cancel()
+    monitor = nil
+    pendingOnline?.cancel()
+    pendingOnline = nil
+    observedPath = nil
+    publishedPath = nil
+    online = false
+  }
+
+  private func pathChanged(_ path: NWPath) {
+    guard path != observedPath else { return }
+    observedPath = path
+    pendingOnline?.cancel()
+    pendingOnline = nil
+    guard path.status == .satisfied else {
+      if online {
+        online = false
+        publish("networkChanged")
+      }
+      return
+    }
+    // Report loss immediately. Give a newly satisfied or changed route time
+    // to settle before asking Dart to dial it.
+    let update = DispatchWorkItem { [weak self] in
+      guard let self, !self.sleeping, !self.online || self.publishedPath != path else { return }
+      self.online = true
+      self.publishedPath = path
+      self.publish("networkChanged")
+    }
+    pendingOnline = update
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(750), execute: update)
   }
 }
 

@@ -12,6 +12,7 @@ import 'package:server_box/core/chan.dart';
 import 'package:server_box/core/extension/context/locale.dart';
 import 'package:server_box/core/service/tray.dart';
 import 'package:server_box/core/sync.dart';
+import 'package:server_box/core/system_power.dart';
 import 'package:server_box/core/utils/desktop_shortcuts.dart';
 import 'package:server_box/data/model/app/keybinding.dart';
 import 'package:server_box/data/model/app/tab.dart';
@@ -78,6 +79,7 @@ class _HomePageState extends ConsumerState<HomePage>
   bool? _lastFullscreenMode;
   DateTime? _pausedTime;
   int _serverRefreshCycle = 0;
+  final _systemPower = Platform.isMacOS ? SystemPowerChannel() : null;
 
   /// Guards against two of [_HomePageLifecycle._consumePending] being up at
   /// once.
@@ -184,6 +186,7 @@ class _HomePageState extends ConsumerState<HomePage>
 
   @override
   void dispose() {
+    _systemPower?.dispose();
     _stopServerRefreshCycle();
     if (isMobile) {
       SystemUIs.switchStatusBar(hide: false);
@@ -638,6 +641,10 @@ class _HomePageState extends ConsumerState<HomePage>
     // already laid out — this runs after the first frame.
     unawaited(_showLaunchNotices(authed));
 
+    final power = _systemPower;
+    if (power != null) {
+      unawaited(power.start(_handleSystemPower));
+    }
     unawaited(_restartServerRefreshCycle());
 
     bakSync.syncSoon();

@@ -49,6 +49,29 @@ void main() {
     expect(calls, {'a': 1, 'b': 1});
   });
 
+  test(
+    'a replacement refresh starts while the cancelled dial is still open',
+    () async {
+      final oldDial = Completer<void>();
+      final calls = <String>[];
+      final scheduler = ServerRefreshScheduler(
+        maxConcurrent: 1,
+        refresh: (id) async {
+          calls.add(id);
+          if (calls.length == 1) await oldDial.future;
+        },
+      );
+
+      final original = scheduler.refresh(['remote', 'queued']);
+      scheduler.cancel('queued');
+      scheduler.cancel('remote');
+      await scheduler.refresh(['remote']);
+      await original;
+      expect(calls, ['remote', 'remote']);
+      oldDial.completeError(StateError('superseded dial failed late'));
+    },
+  );
+
   test('continues draining after a task fails', () async {
     final calls = <String>[];
     final scheduler = ServerRefreshScheduler(

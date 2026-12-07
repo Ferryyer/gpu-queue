@@ -7,6 +7,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:server_box/core/extension/ssh_client.dart';
+import 'package:server_box/core/ssh_bundle/device_lease.dart';
 import 'package:server_box/core/utils/local_exec.dart';
 import 'package:server_box/core/utils/local_server.dart';
 import 'package:server_box/core/utils/monitor_exec.dart';
@@ -177,6 +178,7 @@ class ServerNotifier extends _$ServerNotifier {
   /// connection was left open. Every path that installs or drops a client keeps
   /// this in step with [ServerState.client].
   SSHClient? _client;
+  final _authenticatingClients = <SSHClient>{};
 
   int _cachedTimeout = 5;
 
@@ -187,6 +189,7 @@ class ServerNotifier extends _$ServerNotifier {
       // [_isRefreshCurrent] — which compares this before reading `state`,
       // and reading `state` after disposal throws.
       _operationGeneration++;
+      _closeAuthenticatingClients();
       unawaited(_disposePersistentShell());
       _source?.close();
       try {
@@ -400,12 +403,14 @@ class ServerNotifier extends _$ServerNotifier {
 
     resetConnectionRetries();
     _operationGeneration++;
+    _closeAuthenticatingClients();
     unawaited(_disposePersistentShell());
     state.client?.close();
     _client = null;
     _usePersistentShellForStatus = true;
     state = state.copyWith(
       spi: spi,
+      status: _copyStatus(state.status, err: null, setErr: true),
       client: null,
       conn: ServerConn.disconnected,
       // The edit may have pointed this server at another machine entirely.
@@ -436,17 +441,59 @@ class ServerNotifier extends _$ServerNotifier {
   }
 
   // Close connection
-  void closeConnection() {
+  void closeConnection({bool preserveFailure = false}) {
     _operationGeneration++;
+    _closeAuthenticatingClients();
     unawaited(_disposePersistentShell());
     state.client?.close();
     _client = null;
     _scriptWritten = false;
     state = state.copyWith(
       client: null,
-      conn: ServerConn.disconnected,
+      conn: preserveFailure && state.conn == ServerConn.failed
+          ? ServerConn.failed
+          : ServerConn.disconnected,
       latencyMs: null,
     );
+  }
+
+  void retireNetworkConnection() {
+    _source?.close();
+    _source = null;
+    closeConnection(preserveFailure: state.spi.autoConnect);
+    TermSessionManager.updateStatus(
+      _sshSessionId,
+      TermSessionStatus.disconnected,
+    );
+  }
+
+  void _closeAuthenticatingClients() {
+    for (final client in _authenticatingClients) {
+      client.close();
+    }
+    _authenticatingClients.clear();
+  }
+
+  Future<SSHClient> _authenticateClient(
+    Future<SSHClient> opening, {
+    required int operation,
+    required Spi spi,
+  }) async {
+    final client = await opening;
+    try {
+      if (_isRefreshCurrent(operation, spi)) {
+        _authenticatingClients.add(client);
+      } else {
+        client.close();
+      }
+      await awaitSshAuthentication(client);
+      return client;
+    } catch (_) {
+      client.close();
+      rethrow;
+    } finally {
+      _authenticatingClients.remove(client);
+    }
   }
 
   // Refresh server status
@@ -465,6 +512,11 @@ class ServerNotifier extends _$ServerNotifier {
   /// decides both whether keyboard-interactive auth may raise a prompt and
   /// whether the wait is shown before the work starts.
   Future<void> refresh({bool interactive = false}) async {
+    if (!ref
+        .read(systemPowerProvider)
+        .allowsPolling(needsNetwork: serverNeedsNetwork(state.spi))) {
+      return;
+    }
     final operation = _operationGeneration;
     // Two refreshes of the *same* generation are the overlap worth stopping.
     if (_refreshingOperation == operation) return;
@@ -916,6 +968,51 @@ class ServerNotifier extends _$ServerNotifier {
     _backgroundShellFailure = null;
   }
 
+  void resetNetworkRetries() {
+    if (automaticSshBlock == null) resetConnectionRetries();
+  }
+
+  Object? get automaticSshBlock {
+    final error = state.status.err;
+    if (error is SSHErr &&
+        (error.type == SSHErrType.auth ||
+            error.type == SSHErrType.interactiveAuth)) {
+      return error;
+    }
+    final shellFailure = _backgroundShellFailure;
+    if (shellFailure != null &&
+        _isAuthenticationRejection(shellFailure.error)) {
+      return shellFailure.error;
+    }
+    final key = state.spi.sshOn?.keyPath;
+    if (key != null) {
+      final lease = DeviceLease.read(
+        key,
+        bundlesRoot: '${Paths.doc}/ssh-client-bundles',
+      );
+      if (lease?.state == DeviceLeaseState.expired ||
+          lease?.state == DeviceLeaseState.revoked) {
+        return const SSHErr(
+          type: SSHErrType.auth,
+          message: 'Feishu device authorization expired or revoked',
+        );
+      }
+    }
+    return null;
+  }
+
+  static bool _isTransportAuthAbort(Object error) =>
+      error is SSHAuthAbortError &&
+      error.reason is! SSHHostkeyError &&
+      (error.message.startsWith('Connection closed before authentication.') ||
+          error.message == 'Authentication timed out');
+
+  static bool _isAuthenticationRejection(Object error) =>
+      (error is SSHErr &&
+          (error.type == SSHErrType.auth ||
+              error.type == SSHErrType.interactiveAuth)) ||
+      (error is SSHAuthError && !_isTransportAuthAbort(error));
+
   /// Something that can run a command on this server.
   ///
   /// The one place that decides *how* a command reaches a server. Callers —
@@ -1205,6 +1302,18 @@ class ServerNotifier extends _$ServerNotifier {
         message: 'No SSH credential configured for ${spi.name}',
       );
     }
+    if (!ref
+        .read(systemPowerProvider)
+        .allowsPolling(needsNetwork: serverNeedsNetwork(spi))) {
+      throw const SSHErr(
+        type: SSHErrType.connect,
+        message: 'Network unavailable',
+      );
+    }
+    if (!interactive) {
+      final block = automaticSshBlock;
+      if (block != null) throw block;
+    }
     if (resetRetries) {
       TryLimiter.reset(_shellTryId);
       _backgroundShellFailure = null;
@@ -1234,14 +1343,19 @@ class ServerNotifier extends _$ServerNotifier {
     // that nothing holds a reference to.
     SSHClient? client;
     try {
-      client = await genClient(
-        spi,
-        timeout: _timeout,
-        onKeyboardInteractive: interactive ? KeyboardInteractiveAuth.handle : null,
-        onHostKeyPrompt: interactive ? null : (_) async => false,
-        allowKeyPrompt: interactive,
+      client = await _authenticateClient(
+        genClient(
+          spi,
+          timeout: _timeout,
+          onKeyboardInteractive: interactive
+              ? KeyboardInteractiveAuth.handle
+              : null,
+          onHostKeyPrompt: interactive ? null : (_) async => false,
+          allowKeyPrompt: interactive,
+        ),
+        operation: gen,
+        spi: spi,
       );
-      await awaitSshAuthentication(client);
       // Checked after, as every await in the refresh paths already does.
       // Authenticating takes as long as the far side and the user take, and
       // editing the server or disconnecting it bumps the generation — so
@@ -1280,13 +1394,13 @@ class ServerNotifier extends _$ServerNotifier {
         rethrow;
       }
       TryLimiter.inc(_shellTryId);
-      if (!interactive || resetRetries) {
+      final authRejected = _isAuthenticationRejection(e);
+      if (authRejected || !interactive || resetRetries) {
         final cause = e is SSHAuthAbortError ? e.reason ?? e : e;
         final droppedBeforeAuth =
             e is SSHAuthAbortError &&
             e.reason == null &&
             e.message.startsWith('Connection closed before authentication.');
-        final authRejected = e is SSHErr && e.type == SSHErrType.auth;
         _backgroundShellFailure = (
           spi: spi,
           since: Stopwatch()..start(),
@@ -1403,16 +1517,19 @@ class ServerNotifier extends _$ServerNotifier {
       final time1 = DateTime.now();
       final elapsed = Stopwatch()..start();
       try {
-        final client = await genClient(
-          spi,
-          timeout: _timeout,
-          onKeyboardInteractive: (server, request) {
-            keyboardInteractiveRequested = true;
-            if (!interactive) return null;
-            return KeyboardInteractiveAuth.handle(server, request);
-          },
+        final client = await _authenticateClient(
+          genClient(
+            spi,
+            timeout: _timeout,
+            onKeyboardInteractive: (server, request) {
+              keyboardInteractiveRequested = true;
+              if (!interactive) return null;
+              return KeyboardInteractiveAuth.handle(server, request);
+            },
+          ),
+          operation: operation,
+          spi: spi,
         );
-        await awaitSshAuthentication(client);
         if (!_isRefreshCurrent(operation, spi)) {
           client.close();
           return;
@@ -1470,11 +1587,7 @@ class ServerNotifier extends _$ServerNotifier {
 
         // dartssh2 uses SSHAuthAbortError for transport loss as well as auth
         // failures. A network drop must remain eligible for the next poll.
-        final transportAbort =
-            e is SSHAuthAbortError &&
-            e.reason is! SSHHostkeyError &&
-            (e.message.startsWith('Connection closed before authentication.') ||
-                e.message == 'Authentication timed out');
+        final transportAbort = _isTransportAuthAbort(e);
         final SSHErr error;
         if (keyboardInteractiveRequested && !interactive) {
           error = SSHErr(
@@ -1486,7 +1599,7 @@ class ServerNotifier extends _$ServerNotifier {
           error = e;
         } else {
           error = SSHErr(
-            type: e is SSHAuthError && !transportAbort
+            type: _isAuthenticationRejection(e)
                 ? SSHErrType.auth
                 : SSHErrType.connect,
             message: e.toString(),
@@ -1510,6 +1623,12 @@ class ServerNotifier extends _$ServerNotifier {
           failureResult = ConnectionResult.unknownError;
         }
 
+        _setFailedState(
+          _copyStatus(state.status, err: error, setErr: true),
+          closeClient: true,
+        );
+        TermSessionManager.remove(_sshSessionId);
+
         try {
           await Stores.connectionStats.recordConnection(
             ConnectionStat(
@@ -1524,15 +1643,6 @@ class ServerNotifier extends _$ServerNotifier {
         } catch (recErr) {
           Loggers.app.warning('Failed to record connection failure', recErr);
         }
-        if (!_isRefreshCurrent(operation, spi)) return;
-        if (!(state.client?.isClosed ?? true)) return;
-
-        _setFailedState(
-          _copyStatus(state.status, err: error, setErr: true),
-          closeClient: true,
-        );
-        // Removed, not just marked dead: there is no session to reconnect to
-        TermSessionManager.remove(_sshSessionId);
         Loggers.app.warning('Connect to ${spi.name} failed', e);
         return;
       }
