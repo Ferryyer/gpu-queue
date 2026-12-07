@@ -101,6 +101,8 @@ void main() {
   test('quotes generated paths and preserves strict gateway routing', () {
     final config = SshClientBundle.parse(zip()).config(key: '/tmp/a "key%file', known: '/tmp/known', config: "/tmp/a'b/config");
     expect(config, contains('StrictHostKeyChecking yes'));
+    expect('  ServerAliveInterval 15\n'.allMatches(config), hasLength(2));
+    expect('  ServerAliveCountMax 2\n'.allMatches(config), hasLength(2));
     expect(config, contains('key%%file'));
     expect(config, contains("/usr/bin/ssh -F '/tmp/a'\\''b/config' -T markflow-gateway"));
     expect(config, isNot(contains('@USER@')));

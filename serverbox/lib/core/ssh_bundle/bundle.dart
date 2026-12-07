@@ -190,10 +190,11 @@ class SshClientBundle {
       return '"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%')}"';
     }
     String host(String alias, Map<String, String> values, String user) =>
-      'Host $alias\n  HostName ${values['hostname']}\n  Port ${values['port']}\n  User $user\n'
-      '  HostKeyAlias ${values['hostkeyalias']}\n  IdentityFile ${quote(key)}\n'
-      '  IdentitiesOnly yes\n  UserKnownHostsFile ${quote(known)}\n  StrictHostKeyChecking yes\n'
-      '  ForwardAgent no\n  RequestTTY no\n  BatchMode yes\n  ConnectTimeout 10\n  ServerAliveInterval 30\n';
+        'Host $alias\n  HostName ${values['hostname']}\n  Port ${values['port']}\n  User $user\n'
+        '  HostKeyAlias ${values['hostkeyalias']}\n  IdentityFile ${quote(key)}\n'
+        '  IdentitiesOnly yes\n  UserKnownHostsFile ${quote(known)}\n  StrictHostKeyChecking yes\n'
+        '  ForwardAgent no\n  RequestTTY no\n  BatchMode yes\n  ConnectTimeout 10\n'
+        '  ServerAliveInterval 15\n  ServerAliveCountMax 2\n';
     return '${host('markflow-gateway', gateway, gateway['user']!)}\n'
       '${host('markflow-cpu', cpu, username)}  ProxyCommand ${command(config, explicitGateway: explicitGateway)}\n';
   }

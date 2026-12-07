@@ -226,12 +226,23 @@ extension _HomePageLifecycle on _HomePageState {
   }
 
   bool get _canRefreshServers {
+    if (Platform.isMacOS) return !ref.read(systemPowerProvider).sleeping;
     if (isDesktop) return true;
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     if (lifecycle == null || lifecycle == AppLifecycleState.resumed) {
       return true;
     }
     return isAndroid && Stores.setting.bgRun.fetch();
+  }
+
+  void _handleSystemPower(SystemPowerState state) {
+    if (!mounted) return;
+    _notifier.applySystemPowerState(state);
+    if (state.sleeping) {
+      _stopServerRefreshCycle();
+    } else {
+      unawaited(_restartServerRefreshCycle());
+    }
   }
 
   /// Starts a new polling cycle without letting its timer race the first run.

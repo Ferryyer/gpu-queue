@@ -4,6 +4,38 @@ import 'package:server_box/core/gpu_queue/session.dart';
 
 void main() {
   const start = '/api/tasks/GQ-0000000000000001/start';
+  testWidgets('recovery waits for an in-flight write, then reads state once', (
+    tester,
+  ) async {
+    final reply = Completer<Map<String, dynamic>>();
+    final calls = <(String, Object?)>[];
+    final session = QueueSession(
+      identity: () => 'test-service',
+      saveAuto: (_) {},
+      request: (path, body, _) async {
+        calls.add((path, body));
+        if (body != null) return reply.future;
+        return {'tasks': <Map<String, dynamic>>[]};
+      },
+    );
+    await tester.pump();
+
+    final body = <String, dynamic>{'revision': 1};
+    final write = session.action(start, body);
+    final result = expectLater(write, throwsStateError);
+    session.transportChanged(available: false);
+    await tester.pump(const Duration(seconds: 5));
+    session.transportChanged(available: true);
+    await tester.pump();
+    expect(calls, [('/api/state', null), (start, body)]);
+
+    reply.completeError(StateError('transport closed'));
+    await result;
+    await tester.pump();
+    expect(calls, [('/api/state', null), (start, body), ('/api/state', null)]);
+    expect(session.connected, isTrue);
+    session.dispose();
+  });
   test('diagnosis is read-only and verifies service identity', () async {
     final calls = <String>[];
     final session = QueueSession(poll: false, identity: () => 'A', saveAuto: (_) {},

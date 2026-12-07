@@ -12,7 +12,11 @@ export 'package:server_box/core/gpu_queue/session.dart';
 
 final queueControllerProvider = Provider.autoDispose
     .family<QueueSession, String>((ref, id) {
+      final needsNetwork = serverNeedsNetwork(ref.read(serverProvider(id)).spi);
       final session = QueueSession(
+        transportAvailable: ref
+            .read(systemPowerProvider)
+            .allowsPolling(needsNetwork: needsNetwork),
         auto: Stores.setting.gpuQueueAuto.fetch(),
         saveAuto: Stores.setting.gpuQueueAuto.put,
         identity: () {
@@ -45,6 +49,18 @@ final queueControllerProvider = Provider.autoDispose
           return queueSshRequest(ssh, path, body);
         },
       );
+      ref.listen(systemPowerProvider, (previous, next) {
+        final needsNetwork = serverNeedsNetwork(
+          ref.read(serverProvider(id)).spi,
+        );
+        final available = next.allowsPolling(needsNetwork: needsNetwork);
+        final wasAvailable = previous?.allowsPolling(
+          needsNetwork: needsNetwork,
+        );
+        if (available != wasAvailable || (available && needsNetwork)) {
+          session.transportChanged(available: available);
+        }
+      });
       ref.onDispose(session.dispose);
       return session;
     });
