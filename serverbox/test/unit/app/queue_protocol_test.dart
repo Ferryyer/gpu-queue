@@ -3,6 +3,40 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:server_box/core/gpu_queue/protocol.dart';
 
 void main() {
+  test(
+    'reorder sends a complete permutation of approved and unclaimed tasks',
+    () {
+      final tasks = <Map<String, dynamic>>[
+        {'id': 'draft', 'state': 'ready'},
+        {'id': 'a', 'state': 'waiting_gpu', 'approved_at': 'fixture'},
+        {
+          'id': 'hidden',
+          'state': 'checking_resources',
+          'approved_at': 'fixture',
+        },
+        {
+          'id': 'claimed',
+          'state': 'queued',
+          'approved_at': 'fixture',
+          'claimed_at': 'fixture',
+        },
+        {'id': 'c', 'state': 'queued', 'approved_at': 'fixture'},
+        {'id': 'dispatching', 'state': 'dispatching', 'approved_at': 'fixture'},
+      ];
+      expect(QueueProtocol.reorderBody(tasks, 17, 'c', 'a'), {
+        'ids': ['c', 'a', 'hidden'],
+        'revision': 17,
+      });
+      expect(QueueProtocol.reorderBody(tasks, 17, 'a', 'c'), {
+        'ids': ['hidden', 'c', 'a'],
+        'revision': 17,
+      });
+      expect(QueueProtocol.reorderBody(tasks, 17, 'claimed', 'a'), isNull);
+      expect(QueueProtocol.reorderBody(tasks, 17, 'a', 'draft'), isNull);
+      expect(QueueProtocol.reorderBody(tasks, 17, 'c', 'c'), isNull);
+    },
+  );
+
   test('only existing queue API paths are sent over SSH', () {
     expect(QueueProtocol.command('/api/state'), contains('python3 -c'));
     expect(QueueProtocol.command('/api/tasks/cleanup', {'ids': [], 'revision': 0}), contains('python3 -c'));

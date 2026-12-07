@@ -67,6 +67,28 @@ void main() {
     },
   );
   testWidgets(
+    'resource ownership and release intent are visible independently of live telemetry',
+    (tester) async {
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await show(tester, {
+        ...resource(),
+        'ownership': 'queue',
+        'release': {'state': 'pending_interface'},
+      }, connected: false);
+      expect(find.text('归属：任务台申请'), findsOneWidget);
+      expect(find.text('释放：释放意图已保存，等待平台回收回执'), findsOneWidget);
+      await show(tester, {...resource(), 'ownership': 'member'});
+      expect(find.text('归属：成员已有申请'), findsOneWidget);
+      expect(find.textContaining('释放：'), findsNothing);
+      await show(tester, {
+        ...resource(),
+        'ownership': 'queue',
+        'release': {'state': 'confirmed', 'reason': '平台已确认回收该实例'},
+      });
+      expect(find.text('释放：平台已确认回收该实例'), findsOneWidget);
+    },
+  );
+  testWidgets(
     'stale and disconnected monitors cannot present cached numbers as live',
     (tester) async {
       addTearDown(() => tester.binding.setSurfaceSize(null));

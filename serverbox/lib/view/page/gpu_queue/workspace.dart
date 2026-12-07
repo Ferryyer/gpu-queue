@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:server_box/core/gpu_queue/presentation.dart';
@@ -72,6 +73,169 @@ class QueuePanel extends StatelessWidget {
   );
 }
 
+class QueueModeSwitch extends StatelessWidget {
+  const QueueModeSwitch({
+    super.key,
+    required this.auto,
+    required this.onChanged,
+  });
+
+  final bool auto;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) => SegmentedButton<bool>(
+    segments: const [
+      ButtonSegment(value: false, label: Text('编辑模式')),
+      ButtonSegment(value: true, label: Text('自动监看')),
+    ],
+    selected: {auto},
+    onSelectionChanged: (selection) => onChanged(selection.single),
+  );
+}
+
+class QueueAutoNotice extends StatelessWidget {
+  const QueueAutoNotice({super.key, required this.onEdit});
+
+  final VoidCallback onEdit;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 24),
+    child: Wrap(
+      spacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        const Text('自动监看只跟踪已授权任务。切回编辑模式后可开始、编辑或调序。'),
+        TextButton(onPressed: onEdit, child: const Text('切回编辑模式')),
+      ],
+    ),
+  );
+}
+
+Future<bool?> confirmQueueCleanup(BuildContext context, int count) =>
+    showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('清理 $count 条已结束历史？'),
+        content: const Text('当前服务中已完成、已取消及已异常结案的任务记录将从列表移除。工作目录、日志与产物保留。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认清理'),
+          ),
+        ],
+      ),
+    );
+
+/// The page supplies the reorderable prefix in service order.
+class QueueTaskList extends StatefulWidget {
+  const QueueTaskList({
+    super.key,
+    required this.controller,
+    required this.tasks,
+    required this.buildRow,
+    this.draggable = false,
+    this.onMove,
+  });
+
+  final ScrollController controller;
+  final List<Map<String, dynamic>> tasks;
+  final Widget Function(BuildContext context, int index, Widget? handle)
+  buildRow;
+  final bool draggable;
+  final void Function(String source, String target)? onMove;
+
+  @override
+  State<QueueTaskList> createState() => _QueueTaskListState();
+}
+
+class _QueueTaskListState extends State<QueueTaskList> {
+  List<String> _dragIds = [];
+  void Function(String, String)? _moveAtDragStart;
+  Key? _reorderKey;
+
+  @override
+  void didUpdateWidget(QueueTaskList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_moveAtDragStart == null) return;
+    final before = oldWidget.tasks.map((task) => task['id']).toList();
+    final after = widget.tasks.map((task) => task['id']).toList();
+    if (widget.onMove == null || !listEquals(before, after)) {
+      // End the drag before a refreshed list can reparent the dragged row.
+      _moveAtDragStart = null;
+      _reorderKey = UniqueKey();
+    }
+  }
+
+  List<String> get _visibleQueue => widget.tasks
+      .takeWhile(QueueProtocol.canReorder)
+      .map((task) => task['id'] as String)
+      .toList();
+
+  void _reorder(int from, int to) {
+    final move = _moveAtDragStart ?? widget.onMove;
+    final ids = _moveAtDragStart == null ? _visibleQueue : _dragIds;
+    _moveAtDragStart = null;
+    if (move == null ||
+        widget.onMove == null ||
+        !widget.draggable ||
+        from >= ids.length ||
+        !listEquals(_visibleQueue, ids)) {
+      return;
+    }
+    final target = to.clamp(0, ids.length - 1);
+    if (from != target) move(ids[from], ids[target]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final count = widget.onMove == null ? 0 : _visibleQueue.length;
+    if (count < 2) {
+      return ListView.builder(
+        controller: widget.controller,
+        itemCount: widget.tasks.length,
+        itemBuilder: (context, index) => widget.buildRow(context, index, null),
+      );
+    }
+    return ReorderableListView.builder(
+      key: _reorderKey,
+      scrollController: widget.controller,
+      buildDefaultDragHandles: false,
+      itemCount: widget.tasks.length,
+      onReorderStart: (_) {
+        _dragIds = _visibleQueue;
+        _moveAtDragStart = widget.onMove;
+      },
+      onReorderItem: _reorder,
+      itemBuilder: (context, index) {
+        return widget.buildRow(
+          context,
+          index,
+          index < count
+              ? ReorderableDragStartListener(
+                  index: index,
+                  enabled: widget.draggable,
+                  child: const Tooltip(
+                    message: '拖动调整队列顺序',
+                    child: SizedBox(
+                      width: 30,
+                      height: 40,
+                      child: Icon(Icons.drag_handle, size: 18),
+                    ),
+                  ),
+                )
+              : null,
+        );
+      },
+    );
+  }
+}
+
 class QueueStatusBadge extends StatelessWidget {
   const QueueStatusBadge({super.key, required this.task});
   final Map<String, dynamic> task;
@@ -112,10 +276,13 @@ class QueueStatusBadge extends StatelessWidget {
         ),
         const SizedBox(width: 6),
         Flexible(
-          child: Text(
-            QueuePresentation.taskLabel(task),
-            style: TextStyle(fontSize: 12, color: color),
-            overflow: TextOverflow.ellipsis,
+          child: Tooltip(
+            message: QueuePresentation.taskLabel(task),
+            child: Text(
+              QueuePresentation.taskLabel(task),
+              style: TextStyle(fontSize: 12, color: color),
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ),
       ],
@@ -131,11 +298,13 @@ class QueueTaskRow extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.action,
+    this.dragHandle,
   });
   final Map<String, dynamic> task;
   final bool selected;
   final VoidCallback onTap;
   final Widget? action;
+  final Widget? dragHandle;
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
@@ -157,6 +326,11 @@ class QueueTaskRow extends StatelessWidget {
           ),
           child: Row(
             children: [
+              if (dragHandle case final handle?)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: handle,
+                ),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -210,6 +384,19 @@ class QueueTaskRow extends StatelessWidget {
                               );
                       },
                     ),
+                    for (final evidence in [
+                      QueuePresentation.phaseEvidence(task),
+                      QueuePresentation.progressEvidence(task),
+                    ].nonNulls)
+                      Tooltip(
+                        message: evidence,
+                        child: Text(
+                          evidence,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -408,6 +595,18 @@ class QueueTaskOverview extends StatelessWidget {
             QueueTaskAction.latestReady: openCardVersion,
           },
         ),
+        for (final evidence in [
+          QueuePresentation.phaseEvidence(task),
+          QueuePresentation.progressEvidence(
+            task,
+            includeCounters: card.progress.isEmpty,
+          ),
+          QueuePresentation.gpuHandoff(task),
+        ].nonNulls)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(evidence, style: theme.textTheme.bodySmall),
+          ),
         const SizedBox(height: 12),
         Align(
           alignment: Alignment.centerLeft,

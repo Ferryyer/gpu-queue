@@ -2,6 +2,32 @@ import 'dart:convert';
 
 /// No address, credential or shell text is supplied by a task document.
 abstract final class QueueProtocol {
+  static bool canReorder(Map<String, dynamic> task) =>
+      task['approved_at'] != null &&
+      task['claimed_at'] == null &&
+      const {
+        'queued',
+        'waiting_gpu',
+        'checking_resources',
+      }.contains(task['state']);
+
+  /// Send the full service order, including eligible tasks hidden by a filter.
+  static Map<String, dynamic>? reorderBody(
+    Iterable<Map<String, dynamic>> tasks,
+    int revision,
+    String source,
+    String target,
+  ) {
+    final ids = tasks
+        .where(canReorder)
+        .map((task) => task['id'] as String)
+        .toList();
+    final from = ids.indexOf(source), to = ids.indexOf(target);
+    if (from < 0 || to < 0 || from == to) return null;
+    ids.insert(to, ids.removeAt(from));
+    return {'ids': ids, 'revision': revision};
+  }
+
   static String quote(String value) => "'${value.replaceAll("'", "'\\''")}'";
 
   static String command(String path, [Map<String, dynamic>? body]) {

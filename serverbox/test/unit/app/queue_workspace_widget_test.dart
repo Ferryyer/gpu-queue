@@ -42,6 +42,185 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets(
+    'mode switch gates drag handles and the notice returns to editing',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      var records = [
+        {
+          ...task,
+          'id': 'first',
+          'name': 'First',
+          'state': 'queued',
+          'approved_at': 'fixture',
+        },
+        {
+          ...task,
+          'id': 'second',
+          'name': 'Second',
+          'state': 'waiting_gpu',
+          'approved_at': 'fixture',
+        },
+        {...task, 'id': 'running', 'name': 'Running', 'state': 'running'},
+      ];
+      final moves = <(String, String)>[];
+      var auto = true;
+      late StateSetter rebuild;
+      await show(
+        tester,
+        StatefulBuilder(
+          builder: (context, update) {
+            rebuild = update;
+            final snapshot = records;
+            return Column(
+              children: [
+                QueueModeSwitch(
+                  auto: auto,
+                  onChanged: (value) => update(() => auto = value),
+                ),
+                if (auto)
+                  QueueAutoNotice(onEdit: () => update(() => auto = false)),
+                Expanded(
+                  child: QueueTaskList(
+                    controller: controller,
+                    tasks: snapshot,
+                    draggable: !auto,
+                    onMove: auto
+                        ? null
+                        : (source, target) => moves.add((source, target)),
+                    buildRow: (context, index, handle) => QueueSwipeDelete(
+                      key: ValueKey(snapshot[index]['id']),
+                      onDelete: null,
+                      child: QueueTaskRow(
+                        task: snapshot[index],
+                        selected: false,
+                        onTap: () {},
+                        dragHandle: handle,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+        size: const Size(390, 600),
+        scale: 1.5,
+      );
+
+      final handles = find.byType(ReorderableDragStartListener);
+      expect(handles, findsNothing);
+      await tester.tap(find.text('切回编辑模式'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<SegmentedButton<bool>>(find.byType(SegmentedButton<bool>))
+            .selected,
+        {false},
+      );
+      expect(handles, findsNWidgets(2));
+      Future<TestGesture> dragFirst() async {
+        final gesture = await tester.startGesture(
+          tester.getCenter(handles.first),
+          kind: PointerDeviceKind.mouse,
+        );
+        for (final offset in [24.0, 68.0, 40.0]) {
+          await gesture.moveBy(Offset(0, offset));
+          await tester.pump();
+        }
+        return gesture;
+      }
+      final gesture = await dragFirst();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(moves, [('first', 'second')]);
+
+      final staleGesture = await dragFirst();
+      rebuild(() => records = [records[1], records[0], records[2]]);
+      await tester.pumpAndSettle();
+      await staleGesture.up();
+      await tester.pumpAndSettle();
+      expect(moves, hasLength(1));
+
+      await tester.tap(find.text('自动监看'));
+      await tester.pumpAndSettle();
+      expect(handles, findsNothing);
+      expect(find.text('切回编辑模式'), findsOneWidget);
+      expect(moves, hasLength(1));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('history cleanup confirms the count and preserves artifacts', (
+    tester,
+  ) async {
+    bool? confirmed;
+    await show(
+      tester,
+      Builder(
+        builder: (context) => TextButton(
+          onPressed: () async =>
+              confirmed = await confirmQueueCleanup(context, 3),
+          child: const Text('清理已结束历史'),
+        ),
+      ),
+    );
+    await tester.tap(find.text('清理已结束历史'));
+    await tester.pumpAndSettle();
+    expect(find.text('清理 3 条已结束历史？'), findsOneWidget);
+    expect(find.textContaining('工作目录、日志与产物保留'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(confirmed, isFalse);
+    await tester.tap(find.text('清理已结束历史'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认清理'));
+    await tester.pumpAndSettle();
+    expect(confirmed, isTrue);
+  });
+
+  testWidgets('row and detail render archived progress and GPU handoff', (
+    tester,
+  ) async {
+    final record = <String, dynamic>{
+      ...task,
+      'state': 'completed',
+      'phase': '全部步骤成功完成',
+      'phase_updated_at': '2026-10-24T12:05:00Z',
+      'gpu_handoff': 'returned',
+      'steps': ['训练'],
+      'progress': {
+        'source': 'archived_training_log',
+        'step_index': 0,
+        'step': 803,
+        'total_steps': 850,
+        'updated_at': '2026-10-24T12:02:00Z',
+      },
+    };
+    await show(
+      tester,
+      QueueTaskRow(task: record, selected: false, onTap: () {}),
+    );
+    expect(find.textContaining('阶段更新 10-24 20:05'), findsOneWidget);
+    expect(find.textContaining('Step 803 / 850'), findsOneWidget);
+    await show(
+      tester,
+      QueueTaskOverview(
+        task: record,
+        card: QueuePresentation.taskActionCard(record),
+        actions: const {},
+        tasks: [record],
+        onOpenTask: (_) {},
+      ),
+      size: const Size(416, 640),
+    );
+    expect(find.textContaining('存档训练日志（训练）'), findsOneWidget);
+    expect(find.text('GPU 设备已归还'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('version forms submit bounded fields and return the selected draft', (tester) async {
     for (final action in [QueueTaskAction.revise, QueueTaskAction.retry]) {
       final revise = action == QueueTaskAction.revise;
