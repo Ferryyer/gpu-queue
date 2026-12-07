@@ -390,6 +390,72 @@ void main() {
   });
 
   test(
+    'queue evidence retains phase and log times and distinguishes GPU receipts',
+    () {
+      final waiting = <String, dynamic>{
+        'state': 'dispatching',
+        'queue_stage': 'waiting_claim',
+        'phase_updated_at': '2026-10-24T12:01:00Z',
+      };
+      expect(QueuePresentation.taskLabel(waiting), '等待 GPU 执行入口领取');
+      expect(
+        QueuePresentation.phaseEvidence(waiting),
+        contains('10-24 20:01 北京时间'),
+      );
+      expect(
+        QueuePresentation.taskLabel({...waiting, 'state': 'completed'}),
+        '已完成',
+      );
+      expect(
+        QueuePresentation.taskLabel({
+          ...waiting,
+          'queue_stage': 'future_stage',
+        }),
+        '正在投放',
+      );
+      final archived = {
+        ...waiting,
+        'state': 'completed',
+        'gpu_handoff': 'returned',
+        'steps': ['训练'],
+        'progress': {
+          'source': 'archived_training_log',
+          'step_index': 0,
+          'step': 803,
+          'total_steps': 850,
+          'updated_at': '2026-10-24T12:02:00Z',
+        },
+      };
+      expect(
+        QueuePresentation.progressEvidence(archived),
+        'Step 803 / 850 · 存档训练日志（训练） · 步骤更新 10-24 20:02 北京时间',
+      );
+      for (final entry in {
+        'step_log': '步骤日志',
+        'runner_status': '执行器状态',
+        'queue_state': '队列状态',
+      }.entries) {
+        expect(
+          QueuePresentation.progressEvidence({
+            'progress': {'source': entry.key},
+          }),
+          '暂无结构化训练进度 · ${entry.value} · 最近更新 时间暂无记录',
+        );
+      }
+      expect(QueuePresentation.gpuHandoff(archived), 'GPU 设备已归还');
+      expect(
+        QueuePresentation.gpuHandoff({'gpu_handoff': 'awaiting_receipt'}),
+        '等待执行器确认归还 GPU 设备',
+      );
+      expect(
+        QueuePresentation.gpuHandoff({'gpu_handoff': 'closed'}),
+        '平台已确认回收 GPU 实例',
+      );
+      expect(QueuePresentation.progressEvidence({}), isNull);
+    },
+  );
+
+  test(
     'the action card uses queue phases, matching live counters and reported elapsed time',
     () {
       final waiting = QueuePresentation.taskActionCard({

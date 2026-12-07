@@ -37,7 +37,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
   @override
   bool get wantKeepAlive => true;
   String? _selected;
-  String _query = '', _filter = 'all', _sort = 'latest';
+  String _query = '', _filter = 'all', _sort = 'queue';
   int _detailTab = 0;
   bool _deleting = false;
   final _search = TextEditingController();
@@ -63,35 +63,6 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
       actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('知道了'))],
     ),
   );
-
-  void _policy(QueueSession queue) => showDialog<void>(
-                  context: context,
-                  builder: (context) => ListenableBuilder(
-                    listenable: queue,
-                    builder: (context, _) => AlertDialog(
-                      title: const Text('队列策略与连接状态'),
-                      content: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          SwitchListTile(
-                            contentPadding: EdgeInsets.zero,
-                            title: const Text('自动监看已授权队列'),
-                            value: queue.auto,
-                            onChanged: queue.setAuto,
-                          ),
-                          const Text('仅监看已授权队列，不授权新任务。关闭后可手动点击开始或调整顺序。'),
-                        ],
-                      ),
-                      actions: [
-                        TextButton(
-                          onPressed: () => Navigator.pop(context),
-                          child: const Text('关闭'),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
 
   Future<void> _diagnostics(String service, QueueSession queue) async {
     unawaited(queue.diagnose());
@@ -381,23 +352,27 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     }
   }
 
-  Future<void> _move(
+  Future<void> _reorder(
     QueueSession queue,
-    Map<String, dynamic> task,
-    int direction,
-  ) async {
-    final ids = queue.tasks
-        .where(_reorderable)
-        .map((t) => t['id'] as String)
-        .toList();
-    final index = ids.indexOf(task['id']), next = index + direction;
-    if (index < 0 || next < 0 || next >= ids.length) return;
-    ids.insert(next, ids.removeAt(index));
+    String source,
+    String target, {
+    required int revision,
+    required String identity,
+  }) async {
+    if (revision != queue.revision || identity != queue.identity()) {
+      _message('队列已更新，请重新调整顺序');
+      return;
+    }
+    final body = QueueProtocol.reorderBody(
+      queue.tasks,
+      revision,
+      source,
+      target,
+    );
+    if (body == null) return;
     try {
-      await queue.action('/api/queue/reorder', {
-        'ids': ids,
-        'revision': queue.revision,
-      });
+      await queue.action('/api/queue/reorder', body);
+      _message('队列顺序已保存');
     } catch (e) {
       _message(e);
     }
@@ -423,17 +398,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     final ids = candidates.map((t) => t['id'] as String).toList();
     final identity = queue.identity();
     var revision = queue.revision;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('清理 ${ids.length} 个 GPU 任务？'),
-        content: const Text('当前服务中已完成、已取消及已异常结案的任务记录将从列表移除。工作目录、日志与产物保留。'),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(context, rootNavigator: true).pop(false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.of(context, rootNavigator: true).pop(true), child: const Text('确认清理')),
-        ],
-      ),
-    );
+    final confirmed = await confirmQueueCleanup(context, ids.length);
     if (confirmed != true || !mounted || _deleting) return;
     setState(() => _deleting = true);
     var deleted = 0;
@@ -455,14 +420,6 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     }
   }
 
-  static bool _reorderable(Map<String, dynamic> t) =>
-      t['approved_at'] != null &&
-      t['claimed_at'] == null &&
-      const [
-        'queued',
-        'waiting_gpu',
-        'checking_resources',
-      ].contains(t['state']);
   static const _ended = [
     'completed',
     'stopped',
@@ -557,6 +514,11 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
               .toLowerCase()
               .contains(_query.toLowerCase());
         }).toList();
+        final queueOrder = _sort == 'queue';
+        final pending = queueOrder
+            ? tasks.where(QueueProtocol.canReorder).toList()
+            : const <Map<String, dynamic>>[];
+        if (queueOrder) tasks.removeWhere(QueueProtocol.canReorder);
         if (_sort == 'name') {
           tasks.sort((a, b) => '${a['name']}'.compareTo('${b['name']}'));
         } else {
@@ -571,7 +533,15 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
             return group != 0 ? group : timestamp(b).compareTo(timestamp(a));
           });
         }
+        tasks.insertAll(0, pending);
+        final reorderRevision = queue.revision;
+        final reorderIdentity = queue.identity();
         final task = queue.tasks.where((t) => t['id'] == _selected).firstOrNull;
+        final compactToolbar = MediaQuery.sizeOf(context).width < 900;
+        final modeSwitch = QueueModeSwitch(
+          auto: queue.auto,
+          onChanged: queue.setAuto,
+        );
         return Scaffold(
           appBar: AppBar(
             title: Text(
@@ -581,7 +551,20 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                   ? '关联 GPU 任务'
                   : 'GPU 任务',
             ),
+            bottom: compactToolbar
+                ? PreferredSize(
+                    preferredSize: const Size.fromHeight(52),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: modeSwitch,
+                      ),
+                    ),
+                  )
+                : null,
             actions: [
+              if (!compactToolbar) ...[modeSwitch, const SizedBox(width: 16)],
               _serverSelector(service, servers),
               const SizedBox(width: 16),
               Tooltip(
@@ -619,36 +602,29 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                     : () => queue.refresh(connect: true),
                 icon: const Icon(Icons.refresh),
               ),
-              if (MediaQuery.sizeOf(context).width < 900)
+              if (compactToolbar)
                 PopupMenuButton<String>(
                   tooltip: '连接与帮助',
                   onSelected: (value) {
                     if (value == 'diagnose') _diagnostics(service, queue);
                     if (value == 'guide') _guide();
-                    if (value == 'policy') _policy(queue);
                   },
                   itemBuilder: (_) => const [
                     PopupMenuItem(value: 'diagnose', child: Text('连接诊断')),
                     PopupMenuItem(value: 'guide', child: Text('员工接入指南')),
-                    PopupMenuItem(value: 'policy', child: Text('队列策略')),
                   ],
                 )
               else ...[
-              IconButton(
-                tooltip: '连接诊断',
-                onPressed: () => _diagnostics(service, queue),
-                icon: const Icon(Icons.health_and_safety_outlined),
-              ),
-              IconButton(
-                tooltip: '员工接入指南',
-                onPressed: _guide,
-                icon: const Icon(Icons.help_outline),
-              ),
-              IconButton(
-                tooltip: '队列策略与连接状态',
-                onPressed: () => _policy(queue),
-                icon: const Icon(Icons.tune),
-              ),
+                IconButton(
+                  tooltip: '连接诊断',
+                  onPressed: () => _diagnostics(service, queue),
+                  icon: const Icon(Icons.health_and_safety_outlined),
+                ),
+                IconButton(
+                  tooltip: '员工接入指南',
+                  onPressed: _guide,
+                  icon: const Icon(Icons.help_outline),
+                ),
               ],
               const SizedBox(width: 12),
             ],
@@ -657,6 +633,8 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Divider(),
+              if (queue.auto)
+                QueueAutoNotice(onEdit: () => queue.setAuto(false)),
               if (queue.error != null)
                 Padding(
                   padding: const EdgeInsets.symmetric(
@@ -777,6 +755,13 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                 value: _sort,
                                 underline: const SizedBox.shrink(),
                                 items: const [
+                                  DropdownMenuItem(
+                                    value: 'queue',
+                                    child: Text(
+                                      '队列顺序',
+                                      style: TextStyle(fontSize: 13),
+                                    ),
+                                  ),
                                   DropdownMenuItem(value: 'attention', child: Text('待办优先', style: TextStyle(fontSize: 13))),
                                   DropdownMenuItem(
                                     value: 'latest',
@@ -813,18 +798,25 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                   ).textTheme.titleMedium,
                                 ),
                               ),
-                              Text(
-                                '${queue.tasks.where((t) => t['state'] == 'ready').length} 个待开始 · ${queue.tasks.where(QueuePresentation.needsAttention).length} 个需处理',
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
-                              if (!widget.overview && widget.serverFilter == null)
-                                IconButton(
-                                  tooltip: !deleteSupported ? '请先更新个人任务服务以启用删除'
-                                      : '清理历史（$cleanupCount）',
-                                  onPressed: canDelete && cleanupCount > 0 ? () => _cleanup(queue) : null,
-                                  icon: const Icon(Icons.delete_sweep_outlined),
+                              if (!widget.overview &&
+                                  widget.serverFilter == null &&
+                                  cleanupCount > 0)
+                                Tooltip(
+                                  message: !deleteSupported
+                                      ? '请先更新个人任务服务以启用清理'
+                                      : '清理 $cleanupCount 条已结束历史',
+                                  child: TextButton(
+                                    onPressed: canDelete
+                                        ? () => _cleanup(queue)
+                                        : null,
+                                    child: const Text('清理已结束历史'),
+                                  ),
                                 ),
                             ],
+                          ),
+                          Text(
+                            '${queue.tasks.where((t) => t['state'] == 'ready').length} 个待开始 · ${queue.tasks.where(QueuePresentation.needsAttention).length} 个需处理',
+                            style: Theme.of(context).textTheme.bodySmall,
                           ),
                           const SizedBox(height: 16),
                           Expanded(
@@ -886,13 +878,29 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                         ),
                                         const Divider(),
                                         Expanded(
-                                          child: ListView.builder(
+                                          child: QueueTaskList(
                                             key: PageStorageKey(
                                               'tasks:$service',
                                             ),
                                             controller: _listScroll,
-                                            itemCount: tasks.length,
-                                            itemBuilder: (context, index) {
+                                            tasks: tasks,
+                                            draggable:
+                                                !queue.acting &&
+                                                !queue.loading &&
+                                                !_deleting,
+                                            onMove:
+                                                queueOrder &&
+                                                    connected &&
+                                                    !queue.auto
+                                                ? (source, target) => _reorder(
+                                                    queue,
+                                                    source,
+                                                    target,
+                                                    revision: reorderRevision,
+                                                    identity: reorderIdentity,
+                                                  )
+                                                : null,
+                                            buildRow: (context, index, handle) {
                                               final current = tasks[index];
                                               final ended = (_ended.contains(current['state']) &&
                                                   current['control_action']?['action'] != 'stop') ||
@@ -905,6 +913,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                                     : !canDelete ? '请等待任务服务连接并完成同步' : null,
                                                 child: QueueTaskRow(
                                                 task: current,
+                                                dragHandle: handle,
                                                 selected:
                                                     _selected == current['id'],
                                                 action:
@@ -918,7 +927,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                                             ? Tooltip(
                                                                 message:
                                                                     queue.auto
-                                                                    ? '请在队列策略中关闭自动监看后开始'
+                                                                    ? '请切回编辑模式后开始'
                                                                     : '点击才授权当前版本',
                                                                 child: FilledButton(
                                                                   onPressed:
@@ -1082,8 +1091,16 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     final enabled = queue.connected && !queue.acting && !queue.loading;
     final state = task['state'];
     final retiredDraft = QueuePresentation.retiredDraftStates.contains(state);
-    final pending = queue.tasks.where(_reorderable).toList();
+    final pending = queue.tasks.where(QueueProtocol.canReorder).toList();
     final queueIndex = pending.indexWhere((t) => t['id'] == task['id']);
+    final revision = queue.revision, identity = queue.identity();
+    void move(int direction) => _reorder(
+      queue,
+      task['id'] as String,
+      pending[queueIndex + direction]['id'] as String,
+      revision: revision,
+      identity: identity,
+    );
     final card = QueuePresentation.taskActionCard(
       task,
       auto: queue.auto,
@@ -1141,14 +1158,14 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
             QueueTaskAction.removeFromQueue.label,
           ),
           QueueTaskAction.moveUp: enabled && !queue.auto && queueIndex > 0
-              ? () => _move(queue, task, -1)
+              ? () => move(-1)
               : null,
           QueueTaskAction.moveDown:
               enabled &&
                   !queue.auto &&
                   queueIndex >= 0 &&
                   queueIndex < pending.length - 1
-              ? () => _move(queue, task, 1)
+              ? () => move(1)
               : null,
           QueueTaskAction.logs: () => selectTab(1, updateDetail),
           QueueTaskAction.stop: confirm(QueueTaskAction.stop.label),

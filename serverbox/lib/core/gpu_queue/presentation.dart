@@ -359,8 +359,89 @@ abstract final class QueuePresentation {
       !reviewClosed(task) && attentionStates.contains(task['state']);
   static bool canCleanup(Map<String, dynamic> task) =>
       reviewClosed(task) || const {'completed', 'cancelled'}.contains(task['state']);
+
+  static const _queueStages = {
+    'feishu_auth': '等待飞书本人授权',
+    'predecessor': '等待前序任务',
+    'checking_resources': '资源状态核查中',
+    'request_unknown': '申请回执待核查',
+    'request_submitted': '资源申请已提交，等待平台',
+    'resource_ready': '资源就绪，等待投放',
+    'probing': '正在探测已有 GPU',
+    'probe_timeout': '旧 GPU 探测超时',
+    'replacement_submitting': '正在提交补申请',
+    'replacement_submitted': '已补申请，等待平台',
+    'compute_receipt': '等待计算投放回执',
+    'waiting_claim': '等待 GPU 执行入口领取',
+  };
+
+  static String? _queueStage(Map<String, dynamic> task) =>
+      waitingStates.contains(task['state'])
+      ? _queueStages[task['queue_stage']]
+      : null;
+
   static String taskLabel(Map<String, dynamic> task) =>
-      reviewClosed(task) ? '已异常结案' : taskStatus(task['state']);
+      reviewClosed(task) ? '已异常结案' : _queueStage(task) ?? taskStatus(task['state']);
+
+  static String _evidenceTime(Object? value) {
+    final at = taskTime(value);
+    return at == null ? '时间暂无记录' : '${detailTime(at)} 北京时间';
+  }
+
+  static String? phaseEvidence(Map<String, dynamic> task) {
+    final updated = task['phase_updated_at'];
+    if (reviewClosed(task)) {
+      return updated == null ? null : '已异常结案 · 阶段更新 ${_evidenceTime(updated)}';
+    }
+    if (task['state'] == 'ready') return null;
+    final phase = _text(task['phase']);
+    final stage = _queueStage(task);
+    if (phase == null && stage == null && updated == null) return null;
+    return [
+      stage ?? phase ?? taskStatus(task['state']),
+      if (stage != null && phase != null && phase != stage) phase,
+      '阶段更新 ${_evidenceTime(updated)}',
+    ].join(' · ');
+  }
+
+  static String? progressEvidence(
+    Map<String, dynamic> task, {
+    bool includeCounters = true,
+  }) {
+    final progress = task['progress'];
+    if (progress is! Map) return null;
+    final source = progress['source'];
+    final updated = _evidenceTime(progress['updated_at']);
+    if (source == 'training_log' || source == 'archived_training_log') {
+      final names = task['steps'];
+      final index = progress['step_index'];
+      final name =
+          names is List && index is int && index >= 0 && index < names.length
+          ? _text(names[index])
+          : null;
+      final archived = source == 'archived_training_log';
+      final label = archived ? '存档训练日志' : '训练日志';
+      return [
+        if (includeCounters)
+          for (final counter in _trainingCounters(progress)) counter.label,
+        name == null ? label : '$label（$name）',
+        '${archived ? '步骤' : '日志'}更新 $updated',
+      ].join(' · ');
+    }
+    final label = const {
+      'step_log': '步骤日志',
+      'runner_status': '执行器状态',
+      'queue_state': '队列状态',
+    }[source];
+    return label == null ? null : '暂无结构化训练进度 · $label · 最近更新 $updated';
+  }
+
+  static String? gpuHandoff(Map<String, dynamic> task) => const {
+    'awaiting_receipt': '等待执行器确认归还 GPU 设备',
+    'artifacts_pending': 'GPU 设备已归还，等待核验共享产物',
+    'returned': 'GPU 设备已归还',
+    'closed': '平台已确认回收 GPU 实例',
+  }[task['gpu_handoff']];
 
   static bool matches(Map<String, dynamic> task, String filter) => switch (filter) {
     'ready' => task['state'] == 'ready',
@@ -482,7 +563,7 @@ abstract final class QueuePresentation {
           secondary: [
             if (action == 'withdraw') QueueTaskAction.removeFromQueue,
             if (action == 'stop') QueueTaskAction.stop,
-            if (queueRank != null) ...[
+            if (!auto && queueRank != null) ...[
               QueueTaskAction.moveUp,
               QueueTaskAction.moveDown,
             ],
@@ -511,18 +592,7 @@ abstract final class QueuePresentation {
         final counters =
             progress['source'] == 'training_log' &&
                 (stepIndex == null || progress['step_index'] == stepIndex)
-            ? [
-                _taskProgress(
-                  progress['epoch'],
-                  progress['total_epochs'],
-                  'Epoch',
-                ),
-                _taskProgress(
-                  progress['step'],
-                  progress['total_steps'],
-                  'Step',
-                ),
-              ].nonNulls.toList()
+            ? _trainingCounters(progress)
             : const <({String label, double? fraction})>[];
         final times = [
           taskTime(progress['updated_at']),
@@ -616,6 +686,13 @@ abstract final class QueuePresentation {
   static String? _text(Object? value) =>
       value is String && value.trim().isNotEmpty ? value.trim() : null;
 
+  static List<({String label, double? fraction})> _trainingCounters(
+    Map progress,
+  ) => [
+    _taskProgress(progress['epoch'], progress['total_epochs'], 'Epoch'),
+    _taskProgress(progress['step'], progress['total_steps'], 'Step'),
+  ].nonNulls.toList();
+
   static ({String label, double? fraction})? _taskProgress(
     Object? value,
     Object? total,
@@ -670,6 +747,22 @@ abstract final class QueuePresentation {
       }
     }
     return latest;
+  }
+
+  static String resourceOwnership(Map<String, dynamic> resource) =>
+      const {'queue': '任务台申请', 'member': '成员已有申请'}[resource['ownership']] ??
+      '归属待核查';
+
+  static String? resourceRelease(Map<String, dynamic> resource) {
+    final release = resource['release'];
+    if (release is! Map) return null;
+    return _text(release['reason']) ??
+        const {
+          'armed': '等待已批准任务完成 GPU 阶段并确认归还设备',
+          'pending_interface': '释放意图已保存，等待平台回收回执',
+          'pending_confirmation': '等待平台回收回执',
+          'confirmed': '平台已确认回收该实例',
+        }[release['state']];
   }
 
   static String resourceStatus(Map<String, dynamic> resource) {

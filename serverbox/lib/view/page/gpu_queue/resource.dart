@@ -31,6 +31,9 @@ class QueueResourceView extends StatelessWidget {
           ),
           if (!fresh) const Text('实时指标不可用，等待有效采样'),
           if (!fresh) Text(connected ? QueuePresentation.resourceStatus(resource) : '任务服务连接已断开'),
+          Text('归属：${QueuePresentation.resourceOwnership(resource)}'),
+          if (QueuePresentation.resourceRelease(resource) case final release?)
+            Text('释放：$release'),
           if (gpus.isEmpty) const Text('尚无 GPU 采样'),
           for (final gpu in gpus) ...[
             const SizedBox(height: 12),
