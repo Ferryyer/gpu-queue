@@ -14,6 +14,57 @@ from gpuqueue.core import Store
 from gpuqueue.web import Handler
 
 
+def online_versions(page, base, store, manifest, home):
+    with patch('gpuqueue.core.HOME', home):
+        original, _ = store.submit({**manifest, 'title': 'Synthetic online draft'})
+        failed, _ = store.submit({**manifest, 'title': 'Synthetic online failure'})
+    failed['public']['state'] = 'interrupted'
+    store.save(failed)
+    page.set_viewport_size({'width': 1400, 'height': 960})
+    page.goto(base + '/?mode=auto&task=' + original['id'])
+    edit = page.get_by_role('button', name='编辑草稿', exact=True)
+    expect(page.locator('#mode-label')).to_have_text('Auto mode')
+    expect(edit).to_have_count(0)
+    page.locator('#interaction-mode').click()
+    edit.click()
+    dialog = page.get_by_role('dialog', name='编辑草稿')
+    expect(dialog.get_by_label('标题')).to_have_value('Synthetic online draft')
+    dialog.get_by_label('标题').fill('Synthetic online revision')
+    dialog.get_by_label('卡数', exact=True).fill('8')
+    dialog.get_by_label('每卡显存（GB）').fill('24')
+    dialog.get_by_label('预计时长（小时）').fill('2.5')
+    dialog.get_by_label('资源类型').select_option('4090联网')
+    dialog.get_by_label('硬时限（秒）').fill('600')
+    with page.expect_response(lambda response: response.url.endswith('/' + original['id'] + '/revise')) as result:
+        dialog.get_by_role('button', name='保存为新草稿').click()
+    assert result.value.status == 200, result.value.text()
+    revised = result.value.json()['created_task_id']
+    expect(page.locator('#detail h2')).to_have_text('Synthetic online revision')
+    expect(page.locator(f'[data-id="{original["id"]}"] .badge')).to_have_text('已被替代')
+    assert store.get(revised)['doc']['runtime_limit_seconds'] == 600
+
+    page.locator('[data-filter="history"]').click()
+    page.set_viewport_size({'width': 390, 'height': 844})
+    page.locator(f'[data-id="{failed["id"]}"]').click()
+    page.get_by_role('button', name='基于此版重试', exact=True).click()
+    dialog = page.get_by_role('dialog', name='基于此版重试')
+    expect(dialog.get_by_label('标题')).to_have_value('Synthetic online failure')
+    dialog.get_by_label('标题').fill('Synthetic online retry')
+    with page.expect_response(lambda response: response.url.endswith('/' + failed['id'] + '/retry')) as result:
+        dialog.get_by_role('button', name='生成重试草稿').click()
+    assert result.value.status == 200, result.value.text()
+    retry = result.value.json()['created_task_id']
+    expect(page.locator('#detail h2')).to_have_text('Synthetic online retry')
+    expect(page.get_by_role('button', name='开始这一版任务')).to_be_visible()
+    views = {task['id']: task for task in Control(store).state()['tasks']}
+    for created in (retry, revised):
+        assert views[created]['state'] == 'ready'
+        assert views[created]['approved_at'] is None
+        assert views[created]['claimed_at'] is None
+        assert not list((store.root / 'tasks' / created / 'run').iterdir())
+    assert views[retry]['version_relation'] == 'retry'
+
+
 def replay_close(page, base, store, manifest, home):
     with patch('gpuqueue.core.HOME', home):
         expired, _ = store.submit({**manifest, 'title': 'Synthetic silent expiry'})
@@ -155,12 +206,13 @@ def main():
                         expect(latest_retry).to_be_visible()
                         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
                     replay_close(page, base, store, manifest, home)
+                    online_versions(page, base, store, manifest, home)
                     assert not errors, errors
                     browser.close()
             finally:
                 server.shutdown()
                 worker.join()
-    print(f'{args.browser} passed: task versions, owner closure, attention counts, single deletion and history cleanup.')
+    print(f'{args.browser} passed: task versions, online revision and retry, owner closure and history cleanup.')
 
 
 if __name__ == '__main__':

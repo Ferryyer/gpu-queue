@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:server_box/core/gpu_queue/presentation.dart';
 import 'package:server_box/core/utils/gpu_queue_theme.dart';
 import 'package:server_box/view/page/gpu_queue/swipe_delete.dart';
+import 'package:server_box/view/page/gpu_queue/version_dialog.dart';
 import 'package:server_box/view/page/gpu_queue/workspace.dart';
 
 void main() {
@@ -40,6 +41,62 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  testWidgets('version forms submit bounded fields and return the selected draft', (tester) async {
+    for (final action in [QueueTaskAction.revise, QueueTaskAction.retry]) {
+      final revise = action == QueueTaskAction.revise;
+      final original = {
+        ...task,
+        'name': 'Synthetic original',
+        'state': revise ? 'ready' : 'interrupted',
+        'version_action': revise ? 'revise' : 'retry',
+        'version': 'fixture-version',
+        'digest': 'fixture-digest',
+        'runtime_limit_editable': revise,
+        'resources': {'gpus': 1, 'memory_gb': 24, 'estimated_hours': 2, 'type': 'H卡离线'},
+      };
+      expect(QueuePresentation.taskActionCard(original).secondary, contains(action));
+      expect(QueuePresentation.taskActionCard(original, auto: true).secondary, isNot(contains(action)));
+      String? selected;
+      final requests = <Map<String, dynamic>>[];
+      await show(tester, Builder(builder: (context) => TextButton(
+        onPressed: () async {
+          selected = await showDialog<String>(context: context, builder: (_) =>
+            QueueVersionDialog(task: original, action: action, submit: (body) async {
+              requests.add(body);
+              return 'fixture-created';
+            }));
+        },
+        child: Text(action.label),
+      )));
+      await tester.tap(find.text(action.label));
+      await tester.pumpAndSettle();
+      final submit = find.text(revise ? '保存为新草稿' : '生成重试草稿');
+      final title = find.widgetWithText(TextFormField, '标题');
+      expect(find.text('硬时限（秒）'), revise ? findsOneWidget : findsNothing);
+      expect(find.text('Synthetic original'), findsOneWidget);
+      await tester.enterText(title, '');
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(requests, isEmpty);
+      await tester.enterText(title, 'Synthetic new');
+      if (revise) {
+        final limit = find.widgetWithText(TextFormField, '硬时限（秒）');
+        await tester.ensureVisible(limit);
+        await tester.enterText(limit, '90');
+      }
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(selected, 'fixture-created');
+      expect(requests.single, {
+        'title': 'Synthetic new',
+        'digest': 'fixture-digest',
+        'description': '',
+        'resources': {'gpus': 1, 'memory_gb': 24, 'estimated_hours': 2, 'type': 'H卡离线'},
+        if (revise) 'runtime_limit_seconds': 90,
+      });
+    }
+  });
 
   testWidgets('swipe reveals pale red delete but never deletes without a click', (tester) async {
     for (final dark in [false, true]) {

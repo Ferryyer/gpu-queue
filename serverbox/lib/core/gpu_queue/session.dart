@@ -135,10 +135,13 @@ class QueueSession extends ChangeNotifier {
     }
   }
 
-  Future<void> action(String path, Map<String, dynamic> body) async {
+  Future<Map<String, dynamic>> action(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
     if (_disposed) throw StateError('任务页已关闭');
     if (acting || loading) throw StateError('正在同步，请稍后重试');
-    if (auto && (path.endsWith('/start') || path.endsWith('/reorder'))) {
+    if (auto && RegExp(r'/(start|reorder|revise|retry)$').hasMatch(path)) {
       throw StateError('请先切换到 Edit mode');
     }
     if (!connected || _snapshotIdentity != identity()) {
@@ -148,11 +151,12 @@ class QueueSession extends ChangeNotifier {
     _notify();
     try {
       final data = await _request(path, body, QueueConnection.existing);
-      if (_disposed) return;
+      if (_disposed) return data;
       _validateSnapshot(data);
       snapshot = data;
       sampledAt = DateTime.now();
       error = null;
+      return data;
     } catch (e) {
       connected = false;
       error = '$e；请刷新核对操作结果，不会自动重试';

@@ -73,6 +73,29 @@ class NativeTransportTests(unittest.TestCase):
         self.assertEqual(self.request('/api/tasks/'+self.id+'/delete',{'digest':self.digest})['body']['tasks'],[])
         self.assertIsNotNone(self.store.get(self.id))
 
+    def test_online_revision_and_retry_reach_the_private_service(self):
+        source = self.root / 'sample.py'
+        source.write_text('print("fixture")\n')
+        original, _ = self.store.submit({
+            'title': 'Synthetic draft', 'project': str(self.root), 'code_files': [source.name],
+            'steps': [{'argv': [sys.executable, '{code}/sample.py']}],
+        })
+        revise = '/api/tasks/' + original['id'] + '/revise'
+        digest = original['digest']
+        for field in ('steps', 'argv', 'files', 'project'):
+            self.assertEqual(self.request(revise, {'digest': digest, field: 'fixture'})['status'], 400)
+        self.assertEqual(self.request(revise, {'digest': 'stale'})['status'], 409)
+        result = self.request(revise, {'digest': digest, 'title': 'Synthetic revision'})
+        self.assertEqual(result['status'], 200)
+        revised = self.store.get(result['body']['created_task_id'])
+        revised['public']['state'] = 'failed'
+        self.store.save(revised)
+        retry = self.request('/api/tasks/' + revised['id'] + '/retry', {'digest': revised['digest']})
+        self.assertEqual(retry['status'], 200)
+        new = self.store.get(retry['body']['created_task_id'])
+        self.assertEqual(new['public']['state'], 'ready')
+        self.assertIsNone(new['internal']['approved_at'])
+
     def test_unavailable_service_is_not_successful_empty_state(self):
         self.script=self.script.replace(repr(str(self.socket)),repr(str(self.root/'x')))
         result=self.request('/api/state')

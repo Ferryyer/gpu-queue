@@ -282,6 +282,13 @@ class Control:
                 if snapshot:
                     token = hashlib.sha256(canonical(snapshot).encode()).hexdigest()
                     task['control_action'] = {**snapshot, 'token': token}
+                if task_id not in successors:
+                    if cls._editable_draft(task, internal):
+                        task['version_action'] = 'revise'
+                    elif cls._retryable(task, internal):
+                        task['version_action'] = 'retry'
+                    if 'version_action' in task:
+                        task['runtime_limit_editable'] = not record.get('has_cpu_cleanup')
             tasks.append(task)
         if versions:
             created_at = {task['id']: task.get('created_at') for task in tasks}
@@ -320,11 +327,7 @@ class Control:
         return tasks
 
     def _state(self, db, *, include_deleted=False, browser=False):
-        visible = '' if include_deleted else ' WHERE NOT EXISTS (SELECT 1 FROM task_deletions WHERE task_deletions.id=tasks.id)'
-        rows = db.execute("SELECT id,digest,public,internal,json_extract(doc, '$.runtime_limit_seconds') "
-                          'AS runtime_limit_seconds FROM tasks'+visible+' ORDER BY rowid')
-        snapshots = (Store.decode(row, include_doc=False) |
-                     {'runtime_limit_seconds': row['runtime_limit_seconds']} for row in rows)
+        snapshots = Store.view_snapshots(db, include_deleted=include_deleted)
         heartbeat = self.read_heartbeat(db)
         tasks = self.task_views(db, snapshots, heartbeat=heartbeat, browser=browser)
         tasks.sort(key=lambda task: task['position'])
@@ -343,7 +346,16 @@ class Control:
         keys = ('claimed_at', 'request_uuid', 'job_uuid', 'dispatch', 'stop_requested_at')
         return any(internal.get(key) or task.get(key) for key in keys)
 
-    def check_version_parent(self, db, task_id, relation):
+    @staticmethod
+    def check_version_digest(db, task_id, digest):
+        row = db.execute('SELECT digest FROM tasks WHERE id=? AND NOT EXISTS '
+                         '(SELECT 1 FROM task_deletions WHERE id=tasks.id)', (task_id,)).fetchone()
+        if not row:
+            raise ControlError('原任务不存在或已删除', 404)
+        if row['digest'] != digest:
+            raise QueueChanged('任务版本已变化，请刷新后查看')
+
+    def check_version_parent(self, db, task_id, relation, *, online=False):
         task = next((t for t in self._state(db)['tasks'] if t['id'] == task_id), None)
         if task is None:
             raise ControlError('原任务不存在或已删除', 404)
@@ -351,16 +363,50 @@ class Control:
             raise ControlError(f"这一版已有后续版本。最新版本：{task['latest_task_id']}")
         internal = json.loads(db.execute('SELECT internal FROM tasks WHERE id=?', (task_id,)).fetchone()[0])
         if relation == 'revision':
-            self._check_draft(task, internal, allow_withdrawn=True)
+            self._check_draft(task, internal, allow_withdrawn=not online)
+        elif online:
+            if not self._retryable(task, internal):
+                raise ControlError('只有执行状态已确认的非完成任务可以提交重试')
         elif (task['state'] != 'failed' or internal.get('dispatch') in {'submitting', 'unknown'} or
               internal.get('stop_dispatch') in {'submitting', 'unknown'} or
               self._has_execution(internal, task) and not internal.get('terminal_reconciled')):
             raise ControlError('只有执行状态已确认的失败任务可以提交重试')
 
+    @classmethod
+    def _editable_draft(cls, task, internal, *, allow_withdrawn=False):
+        return ((task['state'] == 'ready' or (allow_withdrawn and task['state'] == 'withdrawn'))
+                and not (task['approved_at'] or internal.get('approved_at') or cls._has_execution(internal, task)))
+
+    @classmethod
+    def _retryable(cls, task, internal):
+        state = task['state']
+        if state not in {'failed', 'interrupted', 'stopped', 'cancelled'}:
+            return False
+        if task['review_closed']:
+            return True
+        uncertain = {'submitting', 'unknown'}
+        if internal.get('dispatch') in uncertain or internal.get('stop_dispatch') in uncertain:
+            return False
+        if state == 'cancelled':
+            return not may_execute(task, internal)
+        return bool(internal.get('terminal_reconciled') or
+                    state == 'stopped' and task['stopped_at'] or
+                    not cls._has_execution(internal, task))
+
     def _check_draft(self, task, internal, *, allow_withdrawn=False):
-        if ((task['state'] != 'ready' and not (allow_withdrawn and task['state'] == 'withdrawn')) or
-                task['approved_at'] or internal.get('approved_at') or self._has_execution(internal, task)):
+        if not self._editable_draft(task, internal, allow_withdrawn=allow_withdrawn):
             raise ControlError('只有未获启动授权且尚未派发的草稿可以撤回或替换')
+
+    def derive(self, task_id, digest, relation, overrides):
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            self.check_version_digest(db, task_id, digest)
+            parent = Store.decode(db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
+        try:
+            created, _ = self.store.derive(self, parent, relation, overrides)
+        except ValueError as error:
+            raise ControlError(str(error), 400) from None
+        return {**self.state(), 'created_task_id': created['id']}
 
     def _check_delete(self, db, task):
         row = db.execute('SELECT internal FROM tasks WHERE id=?', (task['id'],)).fetchone()
