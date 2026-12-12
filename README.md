@@ -10,6 +10,33 @@
 
 本项目采用每位成员独立服务与独立 SSH 身份的方式接入，适用于公司内部已有 Markflow 账号。首次使用需按员工指南配置个人服务；它不是跨组织的通用调度平台。
 
+## 统一桌面应用
+
+| 需要什么 | 入口 | 如何核对 |
+| --- | --- | --- |
+| 完整 Mac 客户端，含任务、服务器与终端 | [最新正式版](https://github.com/Ferryyer/gpu-queue/releases/latest) | 选择同一次发布中的 `Inspire-Queue-*.dmg`、`SHA256SUMS` 和 `unified-release.json` |
+| 旧版桌面小组件 | [1.1.3 安装包](https://raw.githubusercontent.com/Ferryyer/gpu-queue/main/downloads/GPU-Queue-Widget-1.1.3-macOS.zip) | [更新清单](updates/gpu-queue-widget.json)与 [ZIP 校验和](downloads/SHA256SUMS) |
+| 1.1.2 更新器报“安装包文件清单不符” | [1.1.4 手动修复包](https://raw.githubusercontent.com/Ferryyer/gpu-queue/main/downloads/GPU-Queue-Widget-1.1.4-macOS.zip) | [手动修复步骤](docs/widget-update-1.1.4.md)，自动更新入口仍为 1.1.3 |
+
+For the full Mac client, open the [latest release](https://github.com/Ferryyer/gpu-queue/releases/latest) and use its DMG, checksums and source tag together. The widget ZIP is a separate legacy download. Installing either client leaves the server scheduler unchanged.
+
+### 校验下载 · Verify a download
+
+以 [v2.0.2023](https://github.com/Ferryyer/gpu-queue/releases/tag/v2.0.2023) 为例，在保存 DMG 和同版 `SHA256SUMS` 的目录运行以下命令。其他版本请替换文件名。
+
+```sh
+name=Inspire-Queue-macos-arm64-2023-unsigned.dmg
+grep -F "  $name" SHA256SUMS | shasum -a 256 -c -
+```
+
+```text
+Inspire-Queue-macos-arm64-2023-unsigned.dmg: OK
+```
+
+该版本面向 Apple Silicon、macOS 13 及以上，采用 ad-hoc 签名，**未经 Apple 公证**。校验和只核对下载内容。详见 [Apple 公证准备](docs/APPLE-NOTARIZATION.md)。
+
+For another release, substitute its exact file name. A matching digest confirms the bytes match the published checksum. The example build targets Apple Silicon on macOS 13 or later and uses an ad-hoc signature without Apple notarization.
+
 ## 修订任务、撤回草稿与重试
 
 `gpuq status <任务ID>` 只读取本地快照，显示完整摘要、上一版本、最新版本与已记录的 GPU 占用和交接回执。网页与桌面任务详情可打开关联记录。历史中的旧快照、日志和产物仍可查看。
@@ -28,18 +55,12 @@
 npx skills add Ferryyer/gpu-queue
 ```
 
-## 统一桌面应用
-
-[下载最新 Inspire Queue Mac 版本](https://github.com/Ferryyer/gpu-queue/releases/latest) · [完整发布记录与校验和](https://github.com/Ferryyer/gpu-queue/releases)
-
-适用 Apple Silicon、macOS 13+。客户端安装不会替换服务器调度服务，版本源码以相应 Release 标签为准。
-
 ## ServerBox 融合
 
 `serverbox/` 为带 GPU 桥接、账号线程卡片和 Mac 自动重连的完整原生客户端源码。
 原生客户端提供总览、任务、服务器、终端与设置，任务详情在应用内打开关联服务器的 SSH 终端和 SFTP 目录。复用已有安全连接配置；Edit/Auto 与重连不会批准任务。网页同步修复焦点、断线读数与任务入口布局。
 
-当前统一桌面版 **2.0.2018 / build 2018**：[Release 与安装包](https://github.com/Ferryyer/gpu-queue/releases/tag/v2.0.2018)。终端入口已固定到左侧，总览仍是默认首页。当前包为 ad-hoc 签名内部版，**未完成 Apple 公证**；开发者账号与验收要求见 [Apple 公证准备](docs/APPLE-NOTARIZATION.md)。
+主分支 `serverbox/` 中的 [版本声明](serverbox/pubspec.yaml) 为 2.0.2018（build 2018）。构建或排查已发布的客户端时，请按[发布记录](https://github.com/Ferryyer/gpu-queue/releases)选用对应标签和 `unified-release.json` 中的 `sourceCommit`。安装客户端不会替换服务器调度服务。
 关于页捐赠与产品推广已移除；源码中未发现内购或功能订阅锁。
 
 详见 [融合范围与验证](docs/SERVER-MONITOR.md) 和 [原生构建说明](serverbox/README.gpu-console.md)。
@@ -56,22 +77,22 @@ Original Inspire Queue code and documentation are available under the [MIT Licen
 
 - `gpuqueue/`：任务固定版本、启动授权、队列控制、平台资源适配及本地网页服务。
 - `web/`：任务台前端，支持 Edit / Auto 和 Shift+Tab。
-- `launchers/macos/widget/`：桌面小组件及独立更新器，当前版本 1.1.3。
+- `launchers/macos/widget/`：桌面小组件及独立更新器，[源码版本](launchers/macos/widget/release.json)为 1.1.4。
 - `scripts/`：安装包生成工具。
 - `tests/`：CPU 单元测试、安装回滚测试及浏览器验证脚本。
-- `downloads/`、`updates/`：1.1.3 安装包、校验和及兼容现有更新器的更新信息。
+- `downloads/`、`updates/`：保留旧版 ZIP、校验和及兼容现有更新器的 1.1.3 更新信息。
 - `worker/`、`drizzle/`、`.openai/`：旧 Sites 发布实现及配置记录；现用服务通过个人 SSH 通道访问。
 
 [下载 macOS 桌面小组件 1.1.3](https://raw.githubusercontent.com/Ferryyer/gpu-queue/main/downloads/GPU-Queue-Widget-1.1.3-macOS.zip) · [校验和](downloads/SHA256SUMS)
 
 ## 1.1.2 更新报“安装包文件清单不符”
 
-可手动安装 [1.1.4 修复包](https://raw.githubusercontent.com/Ferryyer/gpu-queue/codex/mf-8-widget-update-fix/downloads/GPU-Queue-Widget-1.1.4-macOS.zip)。
+可手动安装 [1.1.4 修复包](https://raw.githubusercontent.com/Ferryyer/gpu-queue/main/downloads/GPU-Queue-Widget-1.1.4-macOS.zip)。
 退出小组件及更新窗口，完整解压 ZIP，双击“安装桌面小组件.command”覆盖安装。
 安装保留 SSH 配置、窗口位置和偏好；服务器任务继续运行。旧更新器在安装新版前就会报错，因此需要这一次手动覆盖。
 
 1.1.4 直接校验 ZIP 中央目录与文件头，保留下载大小、SHA-256、精确文件白名单和文件类型/大小检查，不再解析 macOS `unzip` 输出。
-修复包目前在上述审阅分支和 issue 附件，正式更新入口仍为 1.1.3；未改动已发布的旧版包。
+1.1.4 手动修复包已随主分支提供，正式更新入口和无版本号的 ZIP 仍指向 1.1.3。
 验证与限制见 [更新修复说明](docs/widget-update-1.1.4.md)。
 
 ## 安装桌面小组件
@@ -82,7 +103,7 @@ Original Inspire Queue code and documentation are available under the [MIT Licen
 
 ## 本地验证
 
-发往 `main` 的 PR 会在新提交推送后重新运行 `inspire-queue-review-baseline`。这个检查针对 PR 的当前提交检查差异中的空白错误，并运行 `tests/test_gpuqueue.py` 的隔离测试。测试使用临时任务数据和模拟的平台响应，不会申请 GPU。[PR 审查规则](REVIEW.md)说明了哪些改动需要额外验证。
+发往 `main` 的 PR 会在新提交推送后重新运行 `inspire-queue-review-baseline`。这个检查针对 PR 的当前提交检查差异中的空白错误，并运行 `tests/test_*.py` 的隔离测试。测试使用临时任务数据和模拟的平台响应，不会申请 GPU。[PR 审查规则](REVIEW.md)说明了哪些改动需要额外验证。
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py' -v
