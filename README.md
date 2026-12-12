@@ -44,7 +44,13 @@ npx skills add Ferryyer/gpu-queue
 
 详见 [融合范围与验证](docs/SERVER-MONITOR.md) 和 [原生构建说明](serverbox/README.gpu-console.md)。
 原生构建仍需 Flutter/Xcode/Rust 及所列依赖；安装包由 macOS 发布工作流构建，使用 ad-hoc 签名，未做 Apple 公证。
-ServerBox 与其依赖保留各自许可证和来源信息。
+
+## 许可 / License
+
+Inspire Queue 的原创代码与文档采用 [MIT 许可证](LICENSE)。[ServerBox](serverbox/LICENSE) 采用 AGPL-3.0，随附的第三方组件保留各自的许可和来源声明。
+
+Original Inspire Queue code and documentation are available under the [MIT License](LICENSE).
+[ServerBox](serverbox/LICENSE) is licensed under AGPL-3.0. Bundled third-party components retain their own licenses and notices.
 
 ## 组成
 
