@@ -7,7 +7,16 @@ export function stepState(task,index){
  if(['cancelled','stopped'].includes(task.state))return index===task.stage&&record?'stopped':'skipped';
  if(record?.state==='stopped')return 'stopped';
  if(record?.state==='failed')return 'failed';
- if(['failed','interrupted','blocked','execution_unknown'].includes(task.state))return index===task.stage?'failed':index>task.stage?'skipped':'done';
- if(['running','stopping'].includes(task.state)&&task.stage===index)return 'current';
+ if(record?.state==='interrupted')return 'interrupted';
+ // A missing receipt cannot prove success, failure, a skipped step or process exit.
+ if(['blocked','execution_unknown','stopping'].includes(task.state)){
+  if(task.state==='stopping'&&index===task.stage)return 'stopping';
+  return 'unknown';
+ }
+ if(['failed','interrupted'].includes(task.state)){
+  if(index===task.stage)return task.state;
+  return index>task.stage?'skipped':'unknown';
+ }
+ if(task.state==='running'&&task.stage===index)return 'current';
  return 'pending';
 }

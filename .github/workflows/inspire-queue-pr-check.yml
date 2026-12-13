@@ -41,3 +41,5 @@ jobs:
         run: |
           mkdir -p "$HOME/scratch"
           python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Check web task states and interaction modes
+        run: node --test tests/modes.test.cjs
