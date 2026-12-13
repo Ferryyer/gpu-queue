@@ -1,7 +1,8 @@
 import {retiredDraft,stepState} from './model.js';
 import {detailModal} from './detail-modal.js';
-import {resourceView,MonitorHistory} from './monitor.js';
+import {hostView,resourceView,summarizeResources,MonitorHistory} from './monitor.js';
 const monitorHistory=new MonitorHistory();
+let hostSnapshot=null,hostRequest=null;
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 let state={tasks:[],selected:new URL(location.href).searchParams.get('task')},revision=0,heartbeat=null,filter='all',query='',detailTab='overview',selectedStep=null,dragId=null,touchDrag=false,busy=false,timer,stopTarget=null;
 let serviceConnected=false,taskDeleteSupported=false,historyActionPending=false;
@@ -44,9 +45,50 @@ function detailTime(at) {
 }
 const date=value=>detailTime(taskTime(value))||'—';
 function toast(text){$('#toast').textContent=text;$('#toast').classList.add('show');clearTimeout(timer);timer=setTimeout(()=>$('#toast').classList.remove('show'),4000);}
-async function api(path,data){const response=await fetch(path,{method:data?'POST':'GET',credentials:'same-origin',headers:data?{'content-type':'application/json','x-gpuq-action':'1'}:{},body:data?JSON.stringify(data):undefined,cache:'no-store'});const body=await response.json();if(!response.ok)throw Object.assign(new Error(body.error||'连接任务台失败'),{status:response.status});return body;}
+async function api(path,data,signal){const response=await fetch(path,{method:data?'POST':'GET',credentials:'same-origin',headers:data?{'content-type':'application/json','x-gpuq-action':'1'}:{},body:data?JSON.stringify(data):undefined,cache:'no-store',signal});const body=await response.json();if(!response.ok)throw Object.assign(new Error(body.error||'连接任务台失败'),{status:response.status});return body;}
 function apply(data){serviceConnected=true;state.tasks=data.tasks;taskDeleteSupported=data.capabilities?.task_delete===true;revision=data.revision;heartbeat=data.heartbeat;if(!state.tasks.some(t=>t.id===state.selected))state.selected=state.tasks[0]?.id;render();}
-async function load(){if(busy||dragId||touchDrag||versionPending)return;busy=true;const initialRevision=revision;try{const data=await api('/api/state');if(!versionPending&&revision===initialRevision)apply(data);await loadHostMonitor();}catch(error){serviceConnected=false;renderResource();renderMonitor();$('#account-summary').textContent='连接异常 · 上次读数非实时';$('#connection-note').innerHTML='<span>!</span><span>'+esc(error.message)+'。刷新可重试；已运行任务由服务器继续执行。</span>';$('.prototype-tag').textContent='连接异常';}finally{busy=false;}}
+// Only the two read-only polls get a deadline. Never cancel or replay a write.
+async function readSnapshot(path,controller=new AbortController()){
+ let deadline;
+ const timeout=new Promise((_,reject)=>{
+  deadline=setTimeout(()=>{
+   reject(new Error('读取状态超时'));
+   controller.abort();
+  },15000);
+ });
+ try{return await Promise.race([api(path,undefined,controller.signal),timeout]);}
+ finally{clearTimeout(deadline);}
+}
+
+function ageReadings(){
+ if(!serviceConnected)return;
+ renderResource();
+ renderMonitor();
+ renderHostMonitor();
+}
+
+async function load(){
+ if(busy||dragId||touchDrag||versionPending){ageReadings();return;}
+ busy=true;
+ const initialRevision=revision;
+ try{
+  const data=await readSnapshot('/api/state');
+  if(!versionPending&&revision===initialRevision)apply(data);
+  // A slow account sampler must not block task and GPU refreshes.
+  if(serviceConnected)void loadHostMonitor();
+ }catch(error){
+  if(versionPending||revision!==initialRevision)return;
+  serviceConnected=false;
+  hostRequest?.abort();
+  hostRequest=null;
+  markHostUnavailable();
+  renderResource();
+  renderMonitor();
+  $('#connection-note').innerHTML='<span>!</span><span>'+esc(error.message)+'。刷新可重试；已运行任务由服务器继续执行。</span>';
+  $('.prototype-tag').textContent='连接异常';
+ }finally{busy=false;}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)ageReadings();});
 const queueLabels = {
  feishu_auth: '等待飞书本人授权', predecessor: '等待前序任务',
  checking_resources: '资源状态核查中', request_unknown: '申请回执待核查',
@@ -134,7 +176,7 @@ function preserveContext(update){
  window.scrollTo(...oldScroll);
  modal.ensureFocus();
 }
-function render(){preserveContext(()=>{renderStats();renderResource();renderFeishuAuth();renderMonitor();renderList();renderDetail();renderMode();});}
+function render(){preserveContext(()=>{renderStats();renderResource();renderFeishuAuth();renderMonitor();renderHostMonitor();renderList();renderDetail();renderMode();});}
 function renderStats(){const count=fn=>state.tasks.filter(fn).length;$('#stats').innerHTML=[['待你启动',count(t=>t.state==='ready'),'Agent 已准备好，等待你的决定','◷',''],['执行队列',count(queued),'已批准，可拖动调整顺序','☷',''],['正在运行',count(t=>group(t)==='running'),'顺序执行，空闲时增加并行','▷','running'],['需要处理',count(t=>group(t)==='failed'),'查看原因，已有产物保留','!','attention']].map(([name,value,desc,icon,cls])=>`<div class="stat ${cls}"><div class="stat-top">${name}<span class="stat-icon">${icon}</span></div><div class="stat-value">${String(value).padStart(2,'0')}</div><div class="stat-desc">${desc}</div></div>`).join('');$('#nav-count').textContent=state.tasks.length;}
 function renderResource(){
  const resources=heartbeat?.resources||[], releaseNote=$('#resource-policy');
@@ -143,9 +185,23 @@ function renderResource(){
  releaseNote.hidden=!heartbeat?.resource_policy?.release_when_queue_idle;
  releaseNote.textContent=release?.reason||'已保存空闲时释放的偏好。成员端无主动释放入口。';
  const now=Date.now()/1000;
- const fresh=resources.filter(resource=>resourceView(resource,now,serviceConnected).fresh);
- const gpus=fresh.flatMap(resource=>resource.telemetry.gpus||[]);
- const online=serviceConnected&&heartbeat&&Date.now()-Date.parse(heartbeat.at)<120000;$('.prototype-tag').textContent=online?'服务器已连接':'等待服务器';const used=gpus.reduce((n,g)=>n+g.used_mb,0)/1024,total=gpus.reduce((n,g)=>n+g.total_mb,0)/1024;const utilization=gpus.length?Math.round(gpus.reduce((n,g)=>n+g.utilization,0)/gpus.length):null;$('#gpu-value').innerHTML=utilization===null?'—':`${utilization}<small>%</small>`;$('#gpu-bar').style.width=(utilization||0)+'%';$('#memory-value').innerHTML=gpus.length?`${used.toFixed(1)} <small>/ ${Math.round(total)} GiB</small>`:'— <small>GiB</small>';$('#memory-bar').style.width=(total?used/total*100:0)+'%';const pending=resources.filter(r=>r.status==='pending').length;$('.resource-title div>span').innerHTML=`${serviceConnected?'<i class="green-dot"></i>':''} ${!serviceConnected?'连接异常 · 上次采样非实时':gpus.length?`${gpus.length} 张 GPU 已核验`:pending?`${pending} 份已有申请等待就绪`:'开始任务后核查并复用资源'}`;$('#schedule-label').textContent=state.tasks.filter(t=>group(t)==='running').length>1?'● 复用资源 · 并行中':'● 按顺序执行';$('#schedule-hint').textContent='设备互不重叠且满足显存与负载条件时，最多并行 2 个 GPU 任务';$('#connection-note').innerHTML=`<span>${online?'◈':'◷'}</span><span>${heartbeat?.error&&heartbeat.feishu_auth?.state!=='blocked'?esc(heartbeat.error):online?'服务器已连接。提交只进入待启动列表；点击开始后才会复用或申请 GPU。':'等待服务器同步。启动指令会持久保存，服务连接后再处理。'}${heartbeat?' · 最近同步 '+date(heartbeat.at):''}</span>`;}
+ const {count,used,total,utilization}=summarizeResources(resources,now,serviceConnected);
+ const elapsed=Date.now()-Date.parse(heartbeat?.at);
+ const online=serviceConnected&&elapsed>=-5000&&elapsed<120000;
+ $('.prototype-tag').textContent=online?'服务器已连接':'等待服务器';
+ $('#gpu-value').innerHTML=utilization===null?'—':Math.round(utilization)+'<small>%</small>';
+ $('#gpu-bar').style.width=(utilization===null?0:Math.round(utilization))+'%';
+ $('#memory-value').innerHTML=used===null?'— <small>GiB</small>':(used/1024).toFixed(1)+' <small>/ '+Math.round(total/1024)+' GiB</small>';
+ $('#memory-bar').style.width=(total?used/total*100:0)+'%';
+ const pending=resources.filter(r=>r.status==='pending').length;
+ const waiting=resources.some(r=>r.status==='online'||r.status==='ready');
+ let label='开始任务后核查并复用资源';
+ if(!serviceConnected)label='连接异常 · 上次采样非实时';
+ else if(count)label=count+' 张 GPU 已采样'+(used===null||utilization===null?' · 指标不完整':'');
+ else if(waiting)label='等待有效 GPU 采样';
+ else if(pending)label=pending+' 份已有申请等待就绪';
+ $('.resource-title div>span').innerHTML=(count?'<i class="green-dot"></i> ':'')+label;
+ $('#schedule-label').textContent=state.tasks.filter(t=>group(t)==='running').length>1?'● 复用资源 · 并行中':'● 按顺序执行';$('#schedule-hint').textContent='设备互不重叠且满足显存与负载条件时，最多并行 2 个 GPU 任务';$('#connection-note').innerHTML=`<span>${online?'◈':'◷'}</span><span>${heartbeat?.error&&heartbeat.feishu_auth?.state!=='blocked'?esc(heartbeat.error):online?'服务器已连接。提交只进入待启动列表；点击开始后才会复用或申请 GPU。':'等待服务器同步。启动指令会持久保存，服务连接后再处理。'}${heartbeat?' · 最近同步 '+date(heartbeat.at):''}</span>`;}
 function matches(t){return (!query||`${t.name} ${t.project} ${t.agent} ${t.id}`.toLowerCase().includes(query.toLowerCase()))&&(filter==='all'||filter==='queue'&&['queued','running'].includes(group(t))||filter==='ready'&&t.state==='ready'||filter==='history'&&['failed','completed','stopped'].includes(group(t)));}
 function renderList(){renderHistoryButton();let html='';for(const [status,title,caption]of [['running','正在运行','流程成功后自动衔接'],['queued','执行队列','仅已批准的任务会运行'],['ready','待你启动','准备完成后，由你决定'],['failed','需要处理','已有产物保留，不自动重跑'],['stopped','已归档','已有快照和产物保留'],['completed','已完成','结果已保存']]){const tasks=state.tasks.filter(t=>group(t)===status&&matches(t));if(!tasks.length)continue;html+=`<div class="section-label"><span>${title}<span class="count">${tasks.length}</span></span><span class="caption">${caption}</span></div>`;for(const t of tasks){const queue=state.tasks.filter(reorderable),pos=queue.findIndex(x=>x.id===t.id)+1;html+=`<article class="task-row ${t.id===state.selected?'selected':''}" data-id="${t.id}" tabindex="0" aria-label="${esc(t.name)}，${esc(taskLabel(t))}">${reorderable(t)?'<button class="grip" draggable="true" aria-label="拖动排序，或使用上下方向键">⠿</button>':`<span class="task-mark ${group(t)}">${group(t)==='running'?'◉':group(t)==='failed'?'!':t.state==='completed'?'✓':'◇'}</span>`}<div class="task-copy"><div class="task-heading"><span class="task-title">${esc(t.name)}</span><span class="agent ${esc(t.agent.toLowerCase())}">${esc(t.agent)}</span></div><div class="task-subtitle">${esc(t.project)} · ${t.id.slice(0,11)}</div>${taskEvidence(t)}<div class="mini-steps">${t.steps.map((s,i)=>`${i?'<span class="arrow">→</span>':''}<span class="mini-step ${stepState(t,i)}">${stepState(t,i)==='done'?'✓ ':''}${esc(s)}</span>`).join('')}</div>${trainingBar(t)}</div><div class="task-right">${badge(t)}${t.state==='ready'?`<button class="small-start" data-start="${t.id}">开始 →</button>`:reorderable(t)?`<span class="queue-position">队列第 ${pos} 位</span><div class="reorder-buttons"><button data-move="up" aria-label="向前移动" ${pos===1?'disabled':''}>↑</button><button data-move="down" aria-label="向后移动" ${pos===queue.length?'disabled':''}>↓</button></div>`:`<span class="queue-position">${esc(t.elapsed)}</span>`}</div></article>`;}}$('#task-list').innerHTML=html||`<div class="empty">${state.tasks.length?'没有符合条件的任务。':'任务队列为空。'}<br>${state.tasks.length?'试试其他筛选条件。':'让 Codex 或 Claude 准备任务并通过 gpuq submit 提交。'}</div>`;bindRows();renderMode();}
 function versionDetails(task){
@@ -489,7 +545,7 @@ document.addEventListener('keydown',event=>{
 
 function renderMonitor(){
  const resources=heartbeat?.resources||[],now=Date.now()/1000;
- monitorHistory.update(resources,now);
+ monitorHistory.update(resources,now,serviceConnected);
  const statuses={online:'在线',pending:'申请等待中',ready:'等待采样',unknown:'状态待核查',closed:'已关闭'};
  const metric=(value,suffix='')=>value===null?'—':`${esc(value)}${suffix}`;
  $('#server-resources').innerHTML=resources.map(resource=>{
@@ -506,7 +562,12 @@ function renderMonitor(){
  $('#export-monitor').disabled=!heartbeat;
 }
 $('#export-monitor').addEventListener('click',()=>{
- const resources=(heartbeat?.resources||[]).map(resource=>({...resourceView(resource,Date.now()/1000,serviceConnected),history:monitorHistory.samples.get(resource.id)||[]}));
+ const now=Date.now()/1000;
+ const current=heartbeat?.resources||[];
+ monitorHistory.update(current,now,serviceConnected);
+ const resources=current.map(resource=>({
+  ...resourceView(resource,now,serviceConnected),history:monitorHistory.samples.get(resource.id)||[],
+ }));
  const blob=new Blob([JSON.stringify({schema:1,exportedAt:new Date().toISOString(),historyScope:'current-page-last-30-minutes',resources},null,2)],{type:'application/json'});
  const url=URL.createObjectURL(blob),link=document.createElement('a');
  link.href=url;link.download='gpu-queue-monitor.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -514,13 +575,35 @@ $('#export-monitor').addEventListener('click',()=>{
 
 render();load();setInterval(load,5000);
 
+function renderHostMonitor(){
+ if(!hostSnapshot)return;
+ const view=hostView(hostSnapshot,Date.now()/1000,serviceConnected);
+ $('#account-summary').textContent=view.summary;
+ $('#account-threads').textContent=view.text;
+}
+
+function markHostUnavailable(){
+ const previous=hostSnapshot?.available?hostSnapshot:hostSnapshot?.last_success;
+ hostSnapshot={available:false,text:'账号线程采集暂不可用，等待下次连接恢复。',last_success:previous};
+ renderHostMonitor();
+}
+
 async function loadHostMonitor(){
+ if(hostRequest)return;
+ const request=new AbortController();
+ hostRequest=request;
  try{
-  const host=await api('/api/host');
-  $('#account-summary').textContent=host.available?host.text.split('\n')[0]:'采集暂不可用';
-  $('#account-threads').textContent=host.available?host.text:host.text+(host.last_success?'\n\n上次成功（非实时）：\n'+host.last_success.text:'');
+  const host=await readSnapshot('/api/host',request);
+  if(hostRequest!==request||!serviceConnected)return;
+  if(!host||typeof host.available!=='boolean'||typeof host.text!=='string'){
+   markHostUnavailable();
+   return;
+  }
+  hostSnapshot=host;
+  renderHostMonitor();
  }catch{
-  $('#account-summary').textContent='连接异常';
-  $('#account-threads').textContent='账号线程采集暂不可用，等待下次连接恢复。';
+  if(hostRequest===request)markHostUnavailable();
+ }finally{
+  if(hostRequest===request)hostRequest=null;
  }
 }
