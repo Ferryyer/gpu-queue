@@ -233,14 +233,14 @@ test('the inspected step follows only the same task snapshot and valid step rang
  s.context.task=task;
  run('state.tasks=[task];state.selected=task.id;renderDetail();selectedStep=2;detailTab="logs";renderDetail()');
  const panel=s.element('#detail');
- assert.match(panel.innerHTML,/class="log-box">three/);
+ assert.match(panel.innerHTML,/class="log-box">\s*three/);
  task.stage=1;
  run('renderDetail()');
  assert.equal(run('selectedStep'),2);
  task.steps=['prepare','compute'];
  run('renderDetail()');
  assert.equal(run('selectedStep'),null);
- assert.match(panel.innerHTML,/class="log-box">two/);
+ assert.match(panel.innerHTML,/class="log-box">\s*two/);
  for(const key of ['id','digest','version']){
   run('selectedStep=0;detailTab="logs";renderDetail()');
   task[key]+='b';
@@ -260,6 +260,45 @@ test('the log fallback labels task-level output and keeps it separate from step 
  assert.doesNotMatch(logs(0),/entry/);
  assert.match(logs(1),/任务入口日志：\n&lt;entry&gt;\n\n停止操作日志：\nstopped/);
  assert.doesNotMatch(logs(1),/specific|<entry>/);
+});
+
+test('the log follows new output at the end but holds replaced text for a reader',()=>{
+ const s=setup();
+ const log=s.element('#step-log'),note=s.element('#log-note');
+ const run=program=>vm.runInContext(program,s.context);
+ s.context.document.getSelection=()=>null;
+ const paint=(text,source='step')=>{
+  Object.assign(log,{firstChild:{},textContent:text,scrollTop:0,scrollHeight:300,clientHeight:100,dataset:{source}});
+  note.textContent=source;
+  run('restoreLog(view)');
+ };
+ s.context.view=null;
+ paint('one');
+ assert.equal(log.scrollTop,300);
+ log.scrollTop=199.5;
+ run('view=logViewport()');
+ paint('one two');
+ assert.equal(log.scrollTop,300);
+ log.scrollTop=50;
+ run('view=logViewport()');
+ paint('one two three');
+ assert.equal(log.scrollTop,50);
+ assert.equal(log.textContent,'one two three');
+ paint('new tail');
+ assert.equal(log.textContent,'one two');
+ assert.match(note.textContent,/旧片段/);
+ let focused=false;
+ log.focus=()=>{focused=true;};
+ s.element('#log-latest').onclick();
+ assert.ok(focused);
+ assert.equal(log.textContent,'new tail');
+ assert.equal(log.scrollTop,300);
+ assert.doesNotMatch(note.textContent,/旧片段/);
+ paint('entry only','entry');
+ assert.equal(log.textContent,'entry only');
+ run('renderedAttempt="new"');
+ paint('different attempt');
+ assert.equal(log.textContent,'different attempt');
 });
 
 test('a refreshed detail action can regain focus only on the same snapshot',()=>{

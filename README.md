@@ -49,6 +49,12 @@ For another release, substitute its exact file name. A matching digest confirms 
 
 修订成功后，旧草稿移入历史。修订和失败重试都会生成新摘要，成员须在任务台对新版点击「开始」，或通过已配置的飞书对话重新确认。已获启动授权的任务继续按原队列处理。执行状态待核查时，先确认原执行结果。
 
+## 在网页查看步骤日志
+
+在任务详情中点一个步骤，日志框会显示最近同步的输出末尾。向上滚动或选中文字时，刷新会保留阅读位置。如果新返回的日志不再包含原来的开头，网页会标出「旧片段」。点「查看最新」回到最近同步的末尾。任务状态仍会刷新。切换任务、执行记录、步骤或日志来源后，旧片段会清除。
+
+In the web console, select a step to see the end of its recent output. Scroll up or select text to read at your own pace. When the service rotates the log excerpt, **旧片段** marks the earlier text still on screen. Choose **查看最新** to return to the latest output. Task status keeps updating.
+
 ## 安装 Agent Skill（开发与运维辅助）
 
 ```sh
@@ -115,6 +121,7 @@ node --test tests/*.cjs tests/cloud.test.js
 ```sh
 node scripts/build.mjs
 python3 tests/browser_typography_check.py
+python3 tests/browser_task_status.py
 ```
 
 排版检查会启动并在结束后关闭本地 CPU 测试服务，使用合成任务，覆盖 320–1440px、长中英文标题、搜索空态、模式切换、输入框焦点与弹窗。报告及前后截图生成在 `build/typography/`。对比度检查针对可见文字与纯色背景，不等同于完整可访问性审计。

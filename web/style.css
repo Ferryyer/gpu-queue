@@ -90,6 +90,10 @@ button:disabled{opacity:1;color:#76736e;background:#efede7;cursor:default}
 .lifecycle li::before{content:'';position:absolute;inset-inline-start:-20px;top:7px;width:7px;height:7px;border-radius:50%;background:var(--muted)}
 .notice,.notice.failure{font-size:12px;overflow-wrap:anywhere}.notice.failure{color:var(--failure)}
 .log-box{font:12px/1.9 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+.log-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+#log-latest{padding:8px 4px;color:var(--success);text-decoration:underline;text-underline-offset:3px}
+#step-log{margin:4px 0 0;max-height:min(46vh,360px);overflow:auto}
+#step-log:focus-visible{outline:3px solid #8b543e;outline-offset:2px}
 .result-file{font-size:13px;min-width:0;flex-wrap:wrap;overflow-wrap:anywhere}.result-file small,.result-file button,.metric label{font-size:12px}
 .page-footer{font-size:12px;letter-spacing:0;gap:16px;flex-wrap:wrap}
 #toast{font-size:13px;max-height:80vh;overflow:auto}

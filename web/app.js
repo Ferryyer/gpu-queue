@@ -9,7 +9,7 @@ let serviceConnected=false,taskDeleteSupported=false,historyActionPending=false;
 let openChecksTask=null,versionTarget=null,versionPending=false;
 const narrowDetail=matchMedia('(max-width:800px)');
 let detailReturn=null;
-let renderedTask=null,renderedStep=null;
+let renderedTask=null,renderedStep=null,renderedAttempt=null;
 let rowSnapshots=new Map();
 function taskSnapshot(task){
  return task?JSON.stringify([task.id,task.digest??null,task.version??null]):null;
@@ -181,6 +181,61 @@ function detailFocusTarget(){
  return $('#detail h2')||$('#refresh');
 }
 
+function logViewport(){
+ const log=$('#step-log');
+ if(!log?.firstChild||!log.clientHeight||(narrowDetail.matches&&!modal.opened))return null;
+ const selection=document.getSelection();
+ // A selection of the entire region may use the pre itself as an endpoint.
+ const offset=(node,index)=>node===log.firstChild?index:node===log?(index?log.textContent.length:0):null;
+ let range=null;
+ if(selection&&!selection.isCollapsed){
+  const anchor=offset(selection.anchorNode,selection.anchorOffset);
+  const focus=offset(selection.focusNode,selection.focusOffset);
+  if(anchor!==null&&focus!==null)range=[anchor,focus];
+ }
+ return {
+  attempt:renderedAttempt,source:log.dataset.source,text:log.textContent,top:log.scrollTop,
+  reading:log.scrollHeight-log.clientHeight-log.scrollTop>1||range!==null||log.dataset.held==='true',
+  range,
+ };
+}
+
+function restoreLog(view){
+ const log=$('#step-log');
+ if(!log?.firstChild)return;
+ const note=$('#log-note'),label=note.textContent,latest=log.textContent;
+ const jump=()=>{
+  if(log.dataset.held){
+   log.textContent=latest;
+   delete log.dataset.held;
+   note.textContent=label;
+  }
+  log.scrollTop=log.scrollHeight;
+ };
+ $('#log-latest').onclick=()=>{
+  log.focus();
+  const selection=document.getSelection();
+  if(selection&&(selection.anchorNode===log.firstChild||selection.anchorNode===log))selection.removeAllRanges();
+  jump();
+ };
+ if(!view?.reading||view.attempt!==renderedAttempt||view.source!==log.dataset.source){
+  jump();
+  return;
+ }
+ // A rolling tail can replace lines above the viewport. Never apply the
+ // reader's offsets to different text, or to another task, step or source.
+ if(!latest.startsWith(view.text)){
+  log.textContent=view.text;
+  log.dataset.held='true';
+  note.textContent=label+' · 旧片段';
+ }
+ if(view.range){
+  const [anchor,focus]=view.range;
+  document.getSelection().setBaseAndExtent(log.firstChild,anchor,log.firstChild,focus);
+ }
+ log.scrollTop=view.top;
+}
+
 function preserveContext(update){
  const active=document.activeElement;
  const row=active?.closest('[data-id]');
@@ -191,7 +246,7 @@ function preserveContext(update){
  const selector=active?.matches('.task-row')?'.task-row':active?.matches('.grip')?'.grip':active?.dataset.move?'[data-move="'+active.dataset.move+'"]':active?.dataset.start?'[data-start]':null;
  const detailKey=active?.dataset.step!==undefined?'[data-step="'+active.dataset.step+'"]':active?.dataset.detailTab?'[data-detail-tab="'+active.dataset.detailTab+'"]':active?.dataset.detailStart?'[data-detail-start]':active?.hasAttribute('data-detail-version')?'[data-detail-version]':active?.dataset.detailStop?'[data-detail-stop]':active?.dataset.detailDelete?'[data-detail-delete]':active?.dataset.versionTask?'[data-version-task="'+CSS.escape(active.dataset.versionTask)+'"]':active?.id?'#'+CSS.escape(active.id):null;
  const oldScroll=[scrollX,scrollY],detailScroll=$('#detail').scrollTop;
- const logScroll=$('.log-box')?.scrollTop;
+ const view=logViewport();
  update();
  const sameTask=previousTask===renderedTask;
  if(active&&!active.isConnected){
@@ -206,13 +261,12 @@ function preserveContext(update){
    target=detailFocusTarget();
   }else if(detailKey){
    target=document.querySelector(detailKey);
+   if(!target&&active.closest('.log-reader'))target=$('[data-detail-tab="logs"]');
   }
   target?.focus({preventScroll:true});
  }
+ restoreLog(sameTask&&previousStep===renderedStep?view:null);
  $('#detail').scrollTop=sameTask?detailScroll:0;
- if(sameTask&&previousStep===renderedStep&&logScroll!==undefined&&$('.log-box')){
-  $('.log-box').scrollTop=logScroll;
- }
  window.scrollTo(...oldScroll);
  modal.ensureFocus();
 }
@@ -289,6 +343,7 @@ function renderDetail(){
   if(oldChecks)openChecksTask=oldChecks.open?oldChecks.dataset.preflight:null;
  }
  renderedTask=snapshot;
+ renderedAttempt=null;
  if(!t){
   renderedStep=null;
   $('#detail').innerHTML='<div class="empty">选择一个任务<br>查看准备情况和执行步骤</div>';
@@ -298,6 +353,9 @@ function renderDetail(){
  const current=Number.isInteger(t.stage)&&t.stage>=0?t.stage:0;
  const index=selectedStep??Math.min(current,t.steps.length-1);
  renderedStep=index;
+ if(detailTab==='logs'){
+  renderedAttempt=JSON.stringify([t.job_uuid,t.claimed_at,t.steps[index],t.step_records?.[index]?.started_at]);
+ }
  const completed=t.steps.filter((_,i)=>stepState(t,i)==='done').length;
  $('#detail').innerHTML=`<div class="detail-header"><button class="button secondary back-to-tasks" id="back-to-tasks">← 返回任务</button><div class="detail-kicker"><span>任务详情 · ${t.id.slice(0,11)}</span>${badge(t)}</div><h2 tabindex="-1">${esc(t.name)}</h2><p class="detail-description">${esc(t.description)}</p><div class="detail-meta"><span class="agent ${esc(t.agent.toLowerCase())}">${esc(t.agent)}</span><span>${date(t.created_at)} 提交 · 北京时间</span></div>${versionDetails(t)}${t.state==='ready'?`<button class="button primary" data-detail-start="${t.id}">▷ 开始这一版任务</button>`:group(t)==='failed'?'<button class="button secondary" id="diagnostic">复制诊断材料</button>':t.review_closed===true||['completed','stopped','cancelled'].includes(t.state)?'<button class="button secondary" id="view-results">查看已保存产物 ↓</button>':''}${versionButton(t)}${controlButtons(t)}${t.gpu_handoff==='awaiting_receipt'&&!queued(t)?'<div class="notice">等待执行器确认归还 GPU 设备</div>':''}${detailEvidence(t)}</div><dl class="detail-summary"><div><dt>资源需求 · Agent 判断</dt><dd>${t.resources.gpus} 卡${t.memory?' · 每卡 '+t.memory+' GB':''}</dd></div><div><dt>运行时长</dt><dd>${esc(t.elapsed)}</dd></div><div><dt>固定版本</dt><dd>${esc(t.version)}</dd></div><div><dt>启动授权</dt><dd>${t.approved_at?date(t.approved_at):t.state==='ready'?'等待你点击开始':'未授权'}</dd></div></dl><div class="detail-body"><div class="detail-section-title"><span>执行步骤</span><span>${completed} / ${t.steps.length} 已完成</span></div><div class="pipeline">${t.steps.map((_,i)=>pipelineStep(t,i,index)).join('')}</div><div class="detail-tabs">${[['overview','准备检查'],['logs','步骤日志'],['results','结果文件'],['events','生命周期']].map(([id,label])=>`<button data-detail-tab="${id}" class="${detailTab===id?'active':''}">${label}</button>`).join('')}</div><div>${detailContent(t,index)}</div></div>`;$('#back-to-tasks')?.addEventListener('click',closeDetail);$('#detail [data-detail-start]')?.addEventListener('click',()=>start(t.id));$('#detail [data-detail-version]')?.addEventListener('click',()=>editVersion(t));$('#detail [data-detail-stop]')?.addEventListener('click',()=>requestStop(t.id));$('#detail [data-detail-delete]')?.addEventListener('click',()=>deleteRecord(t));$$('[data-version-task]').forEach(b=>b.addEventListener('click',()=>select(b.dataset.versionTask)));$('#diagnostic')?.addEventListener('click',()=>copy(`任务：${t.id}\n版本：${t.version}\n状态：${labels[t.state]}\n原因：${t.failureReason||'待核查'}\n申请：${t.request_uuid||'未申请'}\n任务回执：${t.job_uuid||'未提交'}\n${t.step_records.map(s=>s.name+'\n'+(s.log||'')).join('\n')}`));$('#view-results')?.addEventListener('click',()=>{detailTab='results';preserveContext(renderDetail);});$$('[data-step]').forEach(b=>b.addEventListener('click',()=>{selectedStep=Number(b.dataset.step);detailTab='logs';preserveContext(renderDetail);}));$$('[data-detail-tab]').forEach(b=>b.addEventListener('click',()=>{detailTab=b.dataset.detailTab;preserveContext(renderDetail);}));$$('[data-output]').forEach(b=>b.addEventListener('click',()=>copy(b.dataset.output)));renderMode();}
 function detailContent(t,index){
@@ -307,7 +365,15 @@ function detailContent(t,index){
    step||(t.entry_log?'此步骤暂无单独日志。任务入口日志：\n'+t.entry_log:''),
    t.stop_log?'停止操作日志：\n'+t.stop_log:'',
   ].filter(Boolean).join('\n\n');
-  if(text)return '<pre class="log-box">'+esc(text)+'</pre>';
+  if(text){
+   const source=[step?'步骤日志':t.entry_log?'入口日志':'',t.stop_log?'停止日志':''].filter(Boolean).join('、');
+   return `<div class="log-reader">
+    <div class="log-toolbar"><span id="log-note">${source}</span>
+     <button type="button" id="log-latest" aria-controls="step-log">查看最新</button></div>
+    <pre id="step-log" role="region" tabindex="0" aria-labelledby="log-note" data-source="${source}" class="log-box">
+${esc(text)}</pre>
+   </div>`;
+  }
   if(queued(t))return '<pre class="log-box">'+esc(queueDetails(t))+'</pre>';
   return '<div class="notice">这个步骤尚无日志。运行后会自动同步最近的输出。</div>';
  }
@@ -580,8 +646,10 @@ async function requestReorder(id,target){if(interactionMode==='auto')return;cons
 function move(id,direction){const queue=state.tasks.filter(reorderable),pos=queue.findIndex(t=>t.id===id),target=queue[pos+(direction==='up'?-1:1)];if(target)requestReorder(id,target.id);}
 function select(id){
  detailReturn={task:id,scroll:[scrollX,scrollY]};
+ // Make the narrow reader measurable before restoring its scroll position.
+ if(narrowDetail.matches)document.body.classList.add('detail-open');
  state.selected=id;selectedStep=null;render();
- if(narrowDetail.matches){document.body.classList.add('detail-open');modal.sync(true);}
+ if(narrowDetail.matches)modal.sync(true);
  else detailReturn=null;
 }
 function bindRows(){$$('.task-row').forEach(row=>{const id=row.dataset.id;row.addEventListener('click',event=>{if(!event.target.closest('button'))select(id);});row.addEventListener('keydown',event=>{if(event.target===row&&['Enter',' '].includes(event.key)){event.preventDefault();select(id);}});row.querySelector('[data-start]')?.addEventListener('click',()=>start(id));row.querySelectorAll('[data-move]').forEach(button=>button.addEventListener('click',()=>move(id,button.dataset.move)));const grip=row.querySelector('.grip');if(!grip)return;grip.addEventListener('keydown',event=>{if(['ArrowUp','ArrowDown'].includes(event.key)){event.preventDefault();move(id,event.key==='ArrowUp'?'up':'down');}});grip.addEventListener('dragstart',event=>{dragId=id;event.dataTransfer.effectAllowed='move';event.dataTransfer.setData('text/plain',id);row.classList.add('dragging');});grip.addEventListener('dragend',()=>{dragId=null;$$('.drop-target,.dragging').forEach(el=>el.classList.remove('drop-target','dragging'));});row.addEventListener('dragover',event=>{if(!dragId||dragId===id)return;event.preventDefault();row.classList.add('drop-target');});row.addEventListener('dragleave',()=>row.classList.remove('drop-target'));row.addEventListener('drop',event=>{event.preventDefault();const source=dragId;dragId=null;requestReorder(source,id);});let touch=null;grip.addEventListener('pointerdown',event=>{if(interactionMode==='auto'||event.pointerType==='mouse')return;touchDrag=true;touch={y:event.clientY,moved:false,target:null};grip.setPointerCapture(event.pointerId);});grip.addEventListener('pointermove',event=>{if(!touch)return;if(Math.abs(event.clientY-touch.y)>7)touch.moved=true;if(!touch.moved)return;event.preventDefault();$$('.drop-target').forEach(el=>el.classList.remove('drop-target'));const over=document.elementFromPoint(event.clientX,event.clientY)?.closest('.task-row');touch.target=over?.querySelector('.grip')&&over.dataset.id!==id?over.dataset.id:null;if(touch.target)over.classList.add('drop-target');});grip.addEventListener('pointerup',()=>{const target=touch?.moved&&touch.target;touch=null;touchDrag=false;$$('.drop-target').forEach(el=>el.classList.remove('drop-target'));if(target)requestReorder(id,target);});grip.addEventListener('pointercancel',()=>{touch=null;touchDrag=false;});});}
@@ -612,7 +680,7 @@ function toggleMode(){
 $('#interaction-mode').addEventListener('click',toggleMode);
 document.addEventListener('keydown',event=>{
  if(event.key!=='Tab'||!event.shiftKey||event.ctrlKey||event.altKey||event.metaKey||event.repeat||event.isComposing)return;
- if(modal.opened||event.target.closest('input,textarea,select,[contenteditable],dialog[open]'))return;
+ if(modal.opened||event.target.closest('input,textarea,select,[contenteditable],dialog[open],.log-reader'))return;
  event.preventDefault();toggleMode();
 });
 

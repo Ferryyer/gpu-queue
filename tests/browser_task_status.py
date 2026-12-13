@@ -7,6 +7,115 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 
+def check_log_reader(page, first, refresh, narrow):
+    detail = page.locator('#detail')
+    rows = page.locator('.task-row')
+    detail.locator('[data-step="2"]').click()
+    log = detail.locator('.log-box')
+    expect(log).to_contain_text('third log')
+    assert log.evaluate('el=>el.scrollHeight>el.clientHeight && el.clientHeight>100 && el.tabIndex===0')
+    bottom = 'el=>Math.abs(el.scrollHeight-el.clientHeight-el.scrollTop)<=1'
+    assert log.evaluate(bottom)
+    log.focus()
+    first['step_records'][2]['log'] += 'newest line\n'
+    refresh()
+    expect(log).to_be_focused()
+    assert log.evaluate(bottom)
+
+    # A poll must not move a reader back to the end or lose a selection.
+    log.evaluate("""el=>{
+      el.scrollTop=110;
+      getSelection().setBaseAndExtent(el.firstChild,59,el.firstChild,50);
+    }""")
+    first['step_records'][2]['log'] += 'extra line\n'
+    refresh()
+    expect(log).to_contain_text('extra line')
+    assert log.evaluate('el=>el.scrollTop') == 110
+    assert page.evaluate('getSelection().toString()') == 'third log'
+    assert page.evaluate('getSelection().anchorOffset') == 59
+
+    # A rolling tail can replace the selected text entirely.
+    first['step_records'][2]['log'] = 'replacement output\n' * 100
+    refresh()
+    refresh()
+    expect(log).to_contain_text('third log')
+    expect(detail.locator('#log-note')).to_contain_text('旧片段')
+    assert page.evaluate('getSelection().toString()') == 'third log'
+    assert log.evaluate('el=>el.scrollTop') == 110
+    latest = detail.get_by_role('button', name='查看最新')
+    latest.press('Enter')
+    expect(log).to_contain_text('replacement output')
+    expect(log).to_be_focused()
+    assert log.evaluate(bottom)
+    assert not page.evaluate('getSelection().toString()')
+    page.keyboard.press('Shift+Tab')
+    expect(latest).to_be_focused()
+    expect(page.locator('body')).to_have_attribute('data-mode', 'edit')
+
+    # Keep a scrolled fragment local to this step, even without a selection.
+    log.evaluate('el=>el.scrollTop=52')
+    first['step_records'][2]['log'] = 'another fragment\n' * 100
+    refresh()
+    expect(log).to_contain_text('replacement output')
+    assert log.evaluate('el=>el.scrollTop') == 52
+    start = detail.locator('[data-detail-start]')
+    start.focus()
+    scroll = "document.querySelector('#detail')" if narrow else "document.scrollingElement"
+    log.evaluate("el=>el.scrollIntoView({block:'end'})")
+    before = page.evaluate(f"{scroll}.scrollTop")
+    assert before > 80
+    refresh()
+    expect(start).to_be_focused()
+    assert page.evaluate(f"{scroll}.scrollTop") == before
+    detail.locator('[data-step="0"]').click()
+    expect(log).to_contain_text('first log')
+    expect(detail.locator('#log-note')).not_to_contain_text('旧片段')
+    assert log.evaluate(bottom)
+    assert page.evaluate(f'{scroll}.scrollTop') < before
+    log.evaluate("""el=>{
+      const range=document.createRange(),selection=getSelection();
+      range.selectNodeContents(el);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }""")
+    selected = page.evaluate('getSelection().toString()')
+    assert selected.count('first log') == 100
+    refresh()
+    assert page.evaluate('getSelection().toString()') == selected
+    if narrow:
+        detail.locator('#back-to-tasks').click()
+        refresh()
+        rows.first.click()
+        expect(log).to_contain_text('first log')
+        assert log.evaluate(bottom)
+    detail.locator('[data-step="2"]').click()
+    expect(log).to_contain_text('another fragment')
+    assert log.evaluate(bottom)
+    # A new execution, a different log source and removal all invalidate
+    # the previous reading position, even with the same task ID.
+    for field in ('job_uuid', 'claimed_at', 'started_at'):
+        log.evaluate('el=>el.scrollTop=75')
+        record = first['step_records'][2]
+        target = record if field == 'started_at' else first
+        target[field] = 'synthetic' if field == 'job_uuid' else first['created_at']
+        record['log'] = (field + ' changed\n') * 100
+        refresh()
+        expect(log).to_contain_text(field + ' changed')
+        assert log.evaluate(bottom)
+    log.evaluate('el=>el.scrollTop=56')
+    first['step_records'][2].clear()
+    first['entry_log'] = 'entry only\n' * 100
+    refresh()
+    expect(log).to_contain_text('entry only')
+    expect(detail.locator('#log-note')).to_have_text('入口日志')
+    log.focus()
+    log.evaluate('el=>el.scrollTop=56')
+    first.pop('entry_log')
+    refresh()
+    expect(log).to_have_count(0)
+    expect(detail.locator('[data-detail-tab="logs"]')).to_be_focused()
+
+
 def check_selection(page, tasks, origin):
     # Poll without moving focus to the refresh button.
     page.add_init_script("""
@@ -15,13 +124,14 @@ def check_selection(page, tasks, origin):
     def refresh():
         page.evaluate('window.pollTasks()')
 
-    for width in (1280, 390):
+    for width in (1280, 390, 320):
         narrow = width < 800
         page.set_viewport_size({'width': width, 'height': 844})
         first = {
             'id': 'GQ-0000000000000011', 'name': 'Long task', 'description': '',
             'digest': 'a' * 64, 'version': 'A', 'agent': 'Codex', 'stage': 0,
-            'steps': ['first', 'second', 'last'], 'state': 'ready', 'phase': 'ready',
+            # The first step must be outside the viewport when reading the last.
+            'steps': ['first', 'long step name ' * 100, 'last'], 'state': 'ready', 'phase': 'ready',
             'step_records': [{'log': 'first log\n' * 100}, {}, {'log': 'third log\n' * 100}],
             'events': [], 'checks': [], 'resources': {'gpus': 1},
             'created_at': '2026-12-01T12:00:00+00:00', 'project': 'synthetic',
@@ -34,22 +144,9 @@ def check_selection(page, tasks, origin):
         rows = page.locator('.task-row')
         if narrow:
             rows.first.click()
-        detail.locator('[data-step="2"]').click()
+        check_log_reader(page, first, refresh, narrow)
         log = detail.locator('.log-box')
-        expect(log).to_contain_text('third log')
         start = detail.locator('[data-detail-start]')
-        start.focus()
-        scroll = "document.querySelector('#detail')" if narrow else "document.scrollingElement"
-        log.evaluate("el=>el.scrollIntoView({block:'start'})")
-        before = page.evaluate(f"({scroll}.scrollTop+=80)")
-        assert before > 80
-        refresh()
-        expect(start).to_be_focused()
-        assert page.evaluate(f"{scroll}.scrollTop") == before
-        detail.locator('[data-step="0"]').click()
-        expect(log).to_contain_text('first log')
-        assert page.evaluate(f'{scroll}.scrollTop') < before
-        detail.locator('[data-step="2"]').click()
         start.focus()
         tasks.pop(0)
         refresh()
@@ -247,7 +344,7 @@ def replay(browser_name):
         assert not writes, writes
         assert not errors, errors
         browser.close()
-    print(f'{browser_name}: task progress, collapsible checks, lifecycle order, receipt times, snapshot focus and terminal copy passed')
+    print(f'{browser_name}: task progress, collapsible checks, lifecycle order, receipt times, snapshot focus, log reading and terminal copy passed')
 
 
 if __name__ == '__main__':
