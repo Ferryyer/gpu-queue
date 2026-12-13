@@ -111,3 +111,115 @@ test('detail reconciles stale running records and counts only confirmed steps wi
  task.step_records=[];
  assert.match(detail(),/3 \/ 3 已完成/);
 });
+
+function pollFixture(){
+ const s=setup();
+ const pending=[],alarms=new Map();
+ const run=program=>vm.runInContext(program,s.context);
+ for(const bar of ['#memory-bar','#gpu-bar'])s.element(bar).style={};
+ Object.assign(s.context,{
+  AbortController,
+  setTimeout(callback,delay){alarms.set(callback,delay);return callback;},
+  clearTimeout(key){alarms.delete(key);},
+  fetch(path,options){
+   return new Promise((resolve,reject)=>{
+    pending.push({path,options,reject,reply:body=>resolve({ok:true,json:async()=>body})});
+   });
+  },
+ });
+ const take=path=>{
+  const next=pending.shift();
+  assert.equal(next?.path,path);
+  assert.equal(next.options.method,'GET');
+  return next;
+ };
+ const state=revision=>({revision,tasks:[],heartbeat:{at:new Date().toISOString(),resources:[]}});
+ const tick=()=>run('load()');
+ async function loadState(revision){
+  const loading=tick();
+  take('/api/state').reply(state(revision));
+  await loading;
+ }
+ const expire=()=>{
+  assert.equal(alarms.size,1);
+  const [[callback,delay]]=alarms;
+  assert.equal(delay,15000);
+  callback();
+ };
+ return {...s,pending,alarms,run,tick,take,state,loadState,expire};
+}
+
+const flushPolls=()=>new Promise(resolve=>setImmediate(resolve));
+const hostReading=text=>({available:true,at:Date.now()/1000,text});
+
+test('slow host sampling never blocks task refresh or schedules overlapping host reads',async()=>{
+ const s=pollFixture();
+ await s.loadState(1);
+ const first=s.take('/api/host');
+ await s.loadState(2);
+ assert.equal(s.run('revision'),2);
+ assert.equal(s.pending.length,0);
+ first.reply(hostReading('current sample'));
+ await flushPolls();
+ assert.equal(s.element('#account-summary').textContent,'current sample');
+ assert.equal(s.alarms.size,0);
+});
+
+test('disconnect invalidates a late host response even after the next poll reconnects',async()=>{
+ const s=pollFixture();
+ await s.loadState(1);
+ s.take('/api/host').reply(hostReading('first sample'));
+ await flushPolls();
+ await s.loadState(2);
+ const old=s.take('/api/host');
+ const offline=s.tick();
+ s.take('/api/state').reject(new Error('offline'));
+ await offline;
+ assert.ok(old.options.signal.aborted);
+ assert.match(s.element('#account-threads').textContent,/非实时.*\nfirst sample/s);
+ await s.loadState(3);
+ s.take('/api/host').reply(hostReading('new sample'));
+ await flushPolls();
+ old.reply(hostReading('obsolete sample'));
+ await flushPolls();
+ assert.equal(s.element('#account-summary').textContent,'new sample');
+ assert.equal(s.element('#account-threads').textContent,'new sample');
+ assert.equal(s.alarms.size,0);
+});
+
+test('read deadlines clear pending polls without replaying or accepting late data',async()=>{
+ const s=pollFixture();
+ const stalled=s.tick();
+ const old=s.take('/api/state');
+ s.expire();
+ await stalled;
+ assert.ok(old.options.signal.aborted);
+ assert.equal(s.run('busy'),false);
+ assert.equal(s.pending.length,0);
+ await s.loadState(5);
+ const host=s.take('/api/host');
+ s.expire();
+ await flushPolls();
+ assert.ok(host.options.signal.aborted);
+ assert.equal(s.run('serviceConnected'),true);
+ await s.loadState(6);
+ s.take('/api/host').reply(hostReading('latest'));
+ old.reply(s.state(1));
+ host.reply(hostReading('older'));
+ await flushPolls();
+ assert.equal(s.run('revision'),6);
+ assert.equal(s.element('#account-summary').textContent,'latest');
+ assert.equal(s.alarms.size,0);
+});
+
+test('a failed older state read cannot mark a newer snapshot as disconnected',async()=>{
+ const s=pollFixture();
+ const previous=s.tick();
+ const request=s.take('/api/state');
+ s.context.snapshot=s.state(7);
+ s.run('apply(snapshot)');
+ request.reject(new Error('older failure'));
+ await previous;
+ assert.equal(s.run('revision'),7);
+ assert.equal(s.run('serviceConnected'),true);
+});
