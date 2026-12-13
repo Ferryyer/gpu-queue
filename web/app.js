@@ -9,9 +9,15 @@ let serviceConnected=false,taskDeleteSupported=false,historyActionPending=false;
 let openChecksTask=null,versionTarget=null,versionPending=false;
 const narrowDetail=matchMedia('(max-width:800px)');
 let detailReturn=null;
+let renderedTask=null,renderedStep=null;
+let rowSnapshots=new Map();
+function taskSnapshot(task){
+ return task?JSON.stringify([task.id,task.digest??null,task.version??null]):null;
+}
 const modal=detailModal($('#detail'),{onClose:closeDetail,returnFocus:()=>{
  if(!detailReturn)return;
- document.querySelector('[data-id="'+CSS.escape(detailReturn.task)+'"]')?.focus({preventScroll:true});
+ const row=document.querySelector('[data-id="'+CSS.escape(detailReturn.task)+'"]');
+ (row||$('#refresh')).focus({preventScroll:true});
  window.scrollTo(...detailReturn.scroll);
  detailReturn=null;
 }});
@@ -46,7 +52,18 @@ function detailTime(at) {
 const date=value=>detailTime(taskTime(value))||'—';
 function toast(text){$('#toast').textContent=text;$('#toast').classList.add('show');clearTimeout(timer);timer=setTimeout(()=>$('#toast').classList.remove('show'),4000);}
 async function api(path,data,signal){const response=await fetch(path,{method:data?'POST':'GET',credentials:'same-origin',headers:data?{'content-type':'application/json','x-gpuq-action':'1'}:{},body:data?JSON.stringify(data):undefined,cache:'no-store',signal});const body=await response.json();if(!response.ok)throw Object.assign(new Error(body.error||'连接任务台失败'),{status:response.status});return body;}
-function apply(data){serviceConnected=true;state.tasks=data.tasks;taskDeleteSupported=data.capabilities?.task_delete===true;revision=data.revision;heartbeat=data.heartbeat;if(!state.tasks.some(t=>t.id===state.selected))state.selected=state.tasks[0]?.id;render();}
+function apply(data){
+ serviceConnected=true;
+ state.tasks=data.tasks;
+ taskDeleteSupported=data.capabilities?.task_delete===true;
+ revision=data.revision;
+ heartbeat=data.heartbeat;
+ const missing=!state.tasks.some(t=>t.id===state.selected);
+ if(missing)state.selected=state.tasks[0]?.id;
+ render();
+ // A removed record must not leave a replacement or an empty dialog in place.
+ if(missing&&modal.opened)closeDetail();
+}
 // Only the two read-only polls get a deadline. Never cancel or replay a write.
 async function readSnapshot(path,controller=new AbortController()){
  let deadline;
@@ -158,21 +175,44 @@ function detailEvidence(task) {
  return `<div class="notice">${esc([phase,progress].filter(Boolean).join('\n')).replaceAll('\n','<br>')}</div>`;
 }
 function badge(t){return `<span class="badge ${group(t)}">${t.state==='running'?'● ':''}${esc(taskLabel(t))}</span>`;}
+function detailFocusTarget(){
+ if(modal.opened)return $('#back-to-tasks')||$('#detail');
+ if(narrowDetail.matches)return $('#refresh');
+ return $('#detail h2')||$('#refresh');
+}
+
 function preserveContext(update){
  const active=document.activeElement;
  const row=active?.closest('[data-id]');
  const task=row?.dataset.id;
+ const previousRow=rowSnapshots.get(task);
+ const previousTask=renderedTask,previousStep=renderedStep;
+ const inDetail=active?.closest('#detail');
  const selector=active?.matches('.task-row')?'.task-row':active?.matches('.grip')?'.grip':active?.dataset.move?'[data-move="'+active.dataset.move+'"]':active?.dataset.start?'[data-start]':null;
  const detailKey=active?.dataset.step!==undefined?'[data-step="'+active.dataset.step+'"]':active?.dataset.detailTab?'[data-detail-tab="'+active.dataset.detailTab+'"]':active?.dataset.detailStart?'[data-detail-start]':active?.hasAttribute('data-detail-version')?'[data-detail-version]':active?.dataset.detailStop?'[data-detail-stop]':active?.dataset.detailDelete?'[data-detail-delete]':active?.dataset.versionTask?'[data-version-task="'+CSS.escape(active.dataset.versionTask)+'"]':active?.id?'#'+CSS.escape(active.id):null;
  const oldScroll=[scrollX,scrollY],detailScroll=$('#detail').scrollTop;
  const logScroll=$('.log-box')?.scrollTop;
  update();
+ const sameTask=previousTask===renderedTask;
  if(active&&!active.isConnected){
-  const target=task&&selector?document.querySelector('[data-id="'+CSS.escape(task)+'"]'+(selector==='.task-row'?'':' '+selector)):detailKey?document.querySelector(detailKey):null;
+  let target;
+  if(task&&selector){
+   const nextRow=document.querySelector('[data-id="'+CSS.escape(task)+'"]');
+   target=nextRow&&selector!=='.task-row'&&previousRow===rowSnapshots.get(task)
+    ?nextRow.querySelector(selector):nextRow;
+   target??=nextRow||$('#refresh');
+  }else if(inDetail&&!sameTask){
+   // Do not transfer keyboard focus from one task's action to another's.
+   target=detailFocusTarget();
+  }else if(detailKey){
+   target=document.querySelector(detailKey);
+  }
   target?.focus({preventScroll:true});
  }
- $('#detail').scrollTop=detailScroll;
- if(logScroll!==undefined&&$('.log-box'))$('.log-box').scrollTop=logScroll;
+ $('#detail').scrollTop=sameTask?detailScroll:0;
+ if(sameTask&&previousStep===renderedStep&&logScroll!==undefined&&$('.log-box')){
+  $('.log-box').scrollTop=logScroll;
+ }
  window.scrollTo(...oldScroll);
  modal.ensureFocus();
 }
@@ -203,7 +243,9 @@ function renderResource(){
  $('.resource-title div>span').innerHTML=(count?'<i class="green-dot"></i> ':'')+label;
  $('#schedule-label').textContent=state.tasks.filter(t=>group(t)==='running').length>1?'● 复用资源 · 并行中':'● 按顺序执行';$('#schedule-hint').textContent='设备互不重叠且满足显存与负载条件时，最多并行 2 个 GPU 任务';$('#connection-note').innerHTML=`<span>${online?'◈':'◷'}</span><span>${heartbeat?.error&&heartbeat.feishu_auth?.state!=='blocked'?esc(heartbeat.error):online?'服务器已连接。提交只进入待启动列表；点击开始后才会复用或申请 GPU。':'等待服务器同步。启动指令会持久保存，服务连接后再处理。'}${heartbeat?' · 最近同步 '+date(heartbeat.at):''}</span>`;}
 function matches(t){return (!query||`${t.name} ${t.project} ${t.agent} ${t.id}`.toLowerCase().includes(query.toLowerCase()))&&(filter==='all'||filter==='queue'&&['queued','running'].includes(group(t))||filter==='ready'&&t.state==='ready'||filter==='history'&&['failed','completed','stopped'].includes(group(t)));}
-function renderList(){renderHistoryButton();let html='';for(const [status,title,caption]of [['running','正在运行','流程成功后自动衔接'],['queued','执行队列','仅已批准的任务会运行'],['ready','待你启动','准备完成后，由你决定'],['failed','需要处理','已有产物保留，不自动重跑'],['stopped','已归档','已有快照和产物保留'],['completed','已完成','结果已保存']]){const tasks=state.tasks.filter(t=>group(t)===status&&matches(t));if(!tasks.length)continue;html+=`<div class="section-label"><span>${title}<span class="count">${tasks.length}</span></span><span class="caption">${caption}</span></div>`;for(const t of tasks){const queue=state.tasks.filter(reorderable),pos=queue.findIndex(x=>x.id===t.id)+1;html+=`<article class="task-row ${t.id===state.selected?'selected':''}" data-id="${t.id}" tabindex="0" aria-label="${esc(t.name)}，${esc(taskLabel(t))}">${reorderable(t)?'<button class="grip" draggable="true" aria-label="拖动排序，或使用上下方向键">⠿</button>':`<span class="task-mark ${group(t)}">${group(t)==='running'?'◉':group(t)==='failed'?'!':t.state==='completed'?'✓':'◇'}</span>`}<div class="task-copy"><div class="task-heading"><span class="task-title">${esc(t.name)}</span><span class="agent ${esc(t.agent.toLowerCase())}">${esc(t.agent)}</span></div><div class="task-subtitle">${esc(t.project)} · ${t.id.slice(0,11)}</div>${taskEvidence(t)}<div class="mini-steps">${t.steps.map((s,i)=>`${i?'<span class="arrow">→</span>':''}<span class="mini-step ${stepState(t,i)}">${stepState(t,i)==='done'?'✓ ':''}${esc(s)}</span>`).join('')}</div>${trainingBar(t)}</div><div class="task-right">${badge(t)}${t.state==='ready'?`<button class="small-start" data-start="${t.id}">开始 →</button>`:reorderable(t)?`<span class="queue-position">队列第 ${pos} 位</span><div class="reorder-buttons"><button data-move="up" aria-label="向前移动" ${pos===1?'disabled':''}>↑</button><button data-move="down" aria-label="向后移动" ${pos===queue.length?'disabled':''}>↓</button></div>`:`<span class="queue-position">${esc(t.elapsed)}</span>`}</div></article>`;}}$('#task-list').innerHTML=html||`<div class="empty">${state.tasks.length?'没有符合条件的任务。':'任务队列为空。'}<br>${state.tasks.length?'试试其他筛选条件。':'让 Codex 或 Claude 准备任务并通过 gpuq submit 提交。'}</div>`;bindRows();renderMode();}
+function renderList(){
+ rowSnapshots=new Map(state.tasks.map(task=>[task.id,taskSnapshot(task)]));
+ renderHistoryButton();let html='';for(const [status,title,caption]of [['running','正在运行','流程成功后自动衔接'],['queued','执行队列','仅已批准的任务会运行'],['ready','待你启动','准备完成后，由你决定'],['failed','需要处理','已有产物保留，不自动重跑'],['stopped','已归档','已有快照和产物保留'],['completed','已完成','结果已保存']]){const tasks=state.tasks.filter(t=>group(t)===status&&matches(t));if(!tasks.length)continue;html+=`<div class="section-label"><span>${title}<span class="count">${tasks.length}</span></span><span class="caption">${caption}</span></div>`;for(const t of tasks){const queue=state.tasks.filter(reorderable),pos=queue.findIndex(x=>x.id===t.id)+1;html+=`<article class="task-row ${t.id===state.selected?'selected':''}" data-id="${t.id}" tabindex="0" aria-label="${esc(t.name)}，${esc(taskLabel(t))}">${reorderable(t)?'<button class="grip" draggable="true" aria-label="拖动排序，或使用上下方向键">⠿</button>':`<span class="task-mark ${group(t)}">${group(t)==='running'?'◉':group(t)==='failed'?'!':t.state==='completed'?'✓':'◇'}</span>`}<div class="task-copy"><div class="task-heading"><span class="task-title">${esc(t.name)}</span><span class="agent ${esc(t.agent.toLowerCase())}">${esc(t.agent)}</span></div><div class="task-subtitle">${esc(t.project)} · ${t.id.slice(0,11)}</div>${taskEvidence(t)}<div class="mini-steps">${t.steps.map((s,i)=>`${i?'<span class="arrow">→</span>':''}<span class="mini-step ${stepState(t,i)}">${stepState(t,i)==='done'?'✓ ':''}${esc(s)}</span>`).join('')}</div>${trainingBar(t)}</div><div class="task-right">${badge(t)}${t.state==='ready'?`<button class="small-start" data-start="${t.id}">开始 →</button>`:reorderable(t)?`<span class="queue-position">队列第 ${pos} 位</span><div class="reorder-buttons"><button data-move="up" aria-label="向前移动" ${pos===1?'disabled':''}>↑</button><button data-move="down" aria-label="向后移动" ${pos===queue.length?'disabled':''}>↓</button></div>`:`<span class="queue-position">${esc(t.elapsed)}</span>`}</div></article>`;}}$('#task-list').innerHTML=html||`<div class="empty">${state.tasks.length?'没有符合条件的任务。':'任务队列为空。'}<br>${state.tasks.length?'试试其他筛选条件。':'让 Codex 或 Claude 准备任务并通过 gpuq submit 提交。'}</div>`;bindRows();renderMode();}
 function versionDetails(task){
  if(!task.latest_task_id)return '';
  const link=(label,id)=>state.tasks.some(t=>t.id===id)&&id!==task.id
@@ -236,10 +278,40 @@ function pipelineStep(task,index,selected){
  </button>`;
 }
 function renderDetail(){
- const oldChecks=$('#detail [data-preflight]');
- if(oldChecks)openChecksTask=oldChecks.open?oldChecks.dataset.preflight:null;
- const t=state.tasks.find(t=>t.id===state.selected);if(!t){$('#detail').innerHTML='<div class="empty">选择一个任务<br>查看准备情况和执行步骤</div>';return;}const index=selectedStep??Math.min(t.stage,t.steps.length-1),completed=t.steps.filter((_,i)=>stepState(t,i)==='done').length;$('#detail').innerHTML=`<div class="detail-header"><button class="button secondary back-to-tasks" id="back-to-tasks">← 返回任务</button><div class="detail-kicker"><span>任务详情 · ${t.id.slice(0,11)}</span>${badge(t)}</div><h2>${esc(t.name)}</h2><p class="detail-description">${esc(t.description)}</p><div class="detail-meta"><span class="agent ${esc(t.agent.toLowerCase())}">${esc(t.agent)}</span><span>${date(t.created_at)} 提交 · 北京时间</span></div>${versionDetails(t)}${t.state==='ready'?`<button class="button primary" data-detail-start="${t.id}">▷ 开始这一版任务</button>`:group(t)==='failed'?'<button class="button secondary" id="diagnostic">复制诊断材料</button>':t.review_closed===true||['completed','stopped','cancelled'].includes(t.state)?'<button class="button secondary" id="view-results">查看已保存产物 ↓</button>':''}${versionButton(t)}${controlButtons(t)}${t.gpu_handoff==='awaiting_receipt'&&!queued(t)?'<div class="notice">等待执行器确认归还 GPU 设备</div>':''}${detailEvidence(t)}</div><dl class="detail-summary"><div><dt>资源需求 · Agent 判断</dt><dd>${t.resources.gpus} 卡${t.memory?' · 每卡 '+t.memory+' GB':''}</dd></div><div><dt>运行时长</dt><dd>${esc(t.elapsed)}</dd></div><div><dt>固定版本</dt><dd>${esc(t.version)}</dd></div><div><dt>启动授权</dt><dd>${t.approved_at?date(t.approved_at):t.state==='ready'?'等待你点击开始':'未授权'}</dd></div></dl><div class="detail-body"><div class="detail-section-title"><span>执行步骤</span><span>${completed} / ${t.steps.length} 已完成</span></div><div class="pipeline">${t.steps.map((_,i)=>pipelineStep(t,i,index)).join('')}</div><div class="detail-tabs">${[['overview','准备检查'],['logs','步骤日志'],['results','结果文件'],['events','生命周期']].map(([id,label])=>`<button data-detail-tab="${id}" class="${detailTab===id?'active':''}">${label}</button>`).join('')}</div><div>${detailContent(t,index)}</div></div>`;$('#back-to-tasks')?.addEventListener('click',closeDetail);$('#detail [data-detail-start]')?.addEventListener('click',()=>start(t.id));$('#detail [data-detail-version]')?.addEventListener('click',()=>editVersion(t));$('#detail [data-detail-stop]')?.addEventListener('click',()=>requestStop(t.id));$('#detail [data-detail-delete]')?.addEventListener('click',()=>deleteRecord(t));$$('[data-version-task]').forEach(b=>b.addEventListener('click',()=>select(b.dataset.versionTask)));$('#diagnostic')?.addEventListener('click',()=>copy(`任务：${t.id}\n版本：${t.version}\n状态：${labels[t.state]}\n原因：${t.failureReason||'待核查'}\n申请：${t.request_uuid||'未申请'}\n任务回执：${t.job_uuid||'未提交'}\n${t.step_records.map(s=>s.name+'\n'+(s.log||'')).join('\n')}`));$('#view-results')?.addEventListener('click',()=>{detailTab='results';preserveContext(renderDetail);});$$('[data-step]').forEach(b=>b.addEventListener('click',()=>{selectedStep=Number(b.dataset.step);detailTab='logs';preserveContext(renderDetail);}));$$('[data-detail-tab]').forEach(b=>b.addEventListener('click',()=>{detailTab=b.dataset.detailTab;preserveContext(renderDetail);}));$$('[data-output]').forEach(b=>b.addEventListener('click',()=>copy(b.dataset.output)));renderMode();}
-function detailContent(t,index){if(detailTab==='logs'){const text=[t.step_records[index]?.log||t.entry_log,t.stop_log?'停止操作日志：\n'+t.stop_log:''].filter(Boolean).join('\n\n');return text?`<pre class="log-box">${esc(text)}</pre>`:queued(t)?`<pre class="log-box">${esc(queueDetails(t))}</pre>`:'<div class="notice">这个步骤尚无日志。运行后会自动同步最近的输出。</div>';}if(detailTab==='results'){const outputs=t.step_records.flatMap(s=>s.outputs||[]);return outputs.length?outputs.map(f=>`<div class="result-file"><span>▧</span><div>${esc(f.name)}<small>${Math.round(f.size/1024)} KB · 保存在本人服务器</small></div><button data-output="${esc(f.path)}">复制路径</button></div>`).join(''):'<div class="notice">步骤成功后，已验证的产物会出现在这里。检查点保存在服务器，不上传大文件。</div>';}if(detailTab==='events')return lifecycle(t);return preflight(t)+`<div class="notice ${group(t)==='failed'?'failure':''}">${esc(t.failureReason||'代码与配置已固定版本。流程按顺序执行，失败即停，不因预计时长到了而停止。')}</div>`;}
+ const t=state.tasks.find(t=>t.id===state.selected);
+ const snapshot=taskSnapshot(t);
+ if(snapshot!==renderedTask){
+  selectedStep=null;
+  detailTab='overview';
+  openChecksTask=null;
+ }else{
+  const oldChecks=$('#detail [data-preflight]');
+  if(oldChecks)openChecksTask=oldChecks.open?oldChecks.dataset.preflight:null;
+ }
+ renderedTask=snapshot;
+ if(!t){
+  renderedStep=null;
+  $('#detail').innerHTML='<div class="empty">选择一个任务<br>查看准备情况和执行步骤</div>';
+  return;
+ }
+ if(!Number.isInteger(selectedStep)||selectedStep<0||selectedStep>=t.steps.length)selectedStep=null;
+ const current=Number.isInteger(t.stage)&&t.stage>=0?t.stage:0;
+ const index=selectedStep??Math.min(current,t.steps.length-1);
+ renderedStep=index;
+ const completed=t.steps.filter((_,i)=>stepState(t,i)==='done').length;
+ $('#detail').innerHTML=`<div class="detail-header"><button class="button secondary back-to-tasks" id="back-to-tasks">← 返回任务</button><div class="detail-kicker"><span>任务详情 · ${t.id.slice(0,11)}</span>${badge(t)}</div><h2 tabindex="-1">${esc(t.name)}</h2><p class="detail-description">${esc(t.description)}</p><div class="detail-meta"><span class="agent ${esc(t.agent.toLowerCase())}">${esc(t.agent)}</span><span>${date(t.created_at)} 提交 · 北京时间</span></div>${versionDetails(t)}${t.state==='ready'?`<button class="button primary" data-detail-start="${t.id}">▷ 开始这一版任务</button>`:group(t)==='failed'?'<button class="button secondary" id="diagnostic">复制诊断材料</button>':t.review_closed===true||['completed','stopped','cancelled'].includes(t.state)?'<button class="button secondary" id="view-results">查看已保存产物 ↓</button>':''}${versionButton(t)}${controlButtons(t)}${t.gpu_handoff==='awaiting_receipt'&&!queued(t)?'<div class="notice">等待执行器确认归还 GPU 设备</div>':''}${detailEvidence(t)}</div><dl class="detail-summary"><div><dt>资源需求 · Agent 判断</dt><dd>${t.resources.gpus} 卡${t.memory?' · 每卡 '+t.memory+' GB':''}</dd></div><div><dt>运行时长</dt><dd>${esc(t.elapsed)}</dd></div><div><dt>固定版本</dt><dd>${esc(t.version)}</dd></div><div><dt>启动授权</dt><dd>${t.approved_at?date(t.approved_at):t.state==='ready'?'等待你点击开始':'未授权'}</dd></div></dl><div class="detail-body"><div class="detail-section-title"><span>执行步骤</span><span>${completed} / ${t.steps.length} 已完成</span></div><div class="pipeline">${t.steps.map((_,i)=>pipelineStep(t,i,index)).join('')}</div><div class="detail-tabs">${[['overview','准备检查'],['logs','步骤日志'],['results','结果文件'],['events','生命周期']].map(([id,label])=>`<button data-detail-tab="${id}" class="${detailTab===id?'active':''}">${label}</button>`).join('')}</div><div>${detailContent(t,index)}</div></div>`;$('#back-to-tasks')?.addEventListener('click',closeDetail);$('#detail [data-detail-start]')?.addEventListener('click',()=>start(t.id));$('#detail [data-detail-version]')?.addEventListener('click',()=>editVersion(t));$('#detail [data-detail-stop]')?.addEventListener('click',()=>requestStop(t.id));$('#detail [data-detail-delete]')?.addEventListener('click',()=>deleteRecord(t));$$('[data-version-task]').forEach(b=>b.addEventListener('click',()=>select(b.dataset.versionTask)));$('#diagnostic')?.addEventListener('click',()=>copy(`任务：${t.id}\n版本：${t.version}\n状态：${labels[t.state]}\n原因：${t.failureReason||'待核查'}\n申请：${t.request_uuid||'未申请'}\n任务回执：${t.job_uuid||'未提交'}\n${t.step_records.map(s=>s.name+'\n'+(s.log||'')).join('\n')}`));$('#view-results')?.addEventListener('click',()=>{detailTab='results';preserveContext(renderDetail);});$$('[data-step]').forEach(b=>b.addEventListener('click',()=>{selectedStep=Number(b.dataset.step);detailTab='logs';preserveContext(renderDetail);}));$$('[data-detail-tab]').forEach(b=>b.addEventListener('click',()=>{detailTab=b.dataset.detailTab;preserveContext(renderDetail);}));$$('[data-output]').forEach(b=>b.addEventListener('click',()=>copy(b.dataset.output)));renderMode();}
+function detailContent(t,index){
+ if(detailTab==='logs'){
+  const step=t.step_records?.[index]?.log;
+  const text=[
+   step||(t.entry_log?'此步骤暂无单独日志。任务入口日志：\n'+t.entry_log:''),
+   t.stop_log?'停止操作日志：\n'+t.stop_log:'',
+  ].filter(Boolean).join('\n\n');
+  if(text)return '<pre class="log-box">'+esc(text)+'</pre>';
+  if(queued(t))return '<pre class="log-box">'+esc(queueDetails(t))+'</pre>';
+  return '<div class="notice">这个步骤尚无日志。运行后会自动同步最近的输出。</div>';
+ }
+ if(detailTab==='results'){const outputs=t.step_records.flatMap(s=>s.outputs||[]);return outputs.length?outputs.map(f=>`<div class="result-file"><span>▧</span><div>${esc(f.name)}<small>${Math.round(f.size/1024)} KB · 保存在本人服务器</small></div><button data-output="${esc(f.path)}">复制路径</button></div>`).join(''):'<div class="notice">步骤成功后，已验证的产物会出现在这里。检查点保存在服务器，不上传大文件。</div>';}if(detailTab==='events')return lifecycle(t);return preflight(t)+`<div class="notice ${group(t)==='failed'?'failure':''}">${esc(t.failureReason||'代码与配置已固定版本。流程按顺序执行，失败即停，不因预计时长到了而停止。')}</div>`;}
 async function start(id){if(interactionMode==='auto'){toast('切换到 Edit mode 后可手动启动任务');return;}const t=state.tasks.find(t=>t.id===id);if(!t||t.state!=='ready')return;try{state.selected=id;apply(await api('/api/tasks/'+id+'/start',{digest:t.digest}));toast('已保存启动授权。服务器会先核查并复用资源，必要时申请 GPU。');}catch(error){toast(error.message);await load();}}
 const controlActions={
  withdraw:{label:'撤单',description:'任务将移出执行队列。已提交的 GPU 申请仍按平台状态处理。'},
@@ -293,8 +365,10 @@ function editVersion(task){
 $('#cancel-version').addEventListener('click',()=>$('#version-dialog').close());
 $('#version-dialog').addEventListener('cancel',event=>{if(versionPending)event.preventDefault();});
 $('#version-dialog').addEventListener('close',()=>{
+ const sameTask=versionTarget&&taskSnapshot(versionTarget)===renderedTask;
  versionTarget=null;
- ($('#detail [data-detail-version]')||$('#detail [data-detail-start]'))?.focus();
+ const edit=sameTask&&$('#detail [data-detail-version]:not(:disabled)');
+ (edit||detailFocusTarget())?.focus({preventScroll:true});
 });
 $('#version-form').addEventListener('submit',async event=>{
  event.preventDefault();
