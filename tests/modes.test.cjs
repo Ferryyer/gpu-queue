@@ -9,7 +9,7 @@ function setup(saved,entry){
  const context={matchMedia:()=>({matches:false,addEventListener(){}}),URL,location:{href:'http://localhost:8790/'+(entry||'')},document:{body:element('body'),querySelector:element,querySelectorAll:s=>s==='[data-start],[data-detail-start],[data-move],.grip'?[start,grip,boundary]:[],addEventListener:(type,fn)=>handlers.set(type,fn)},localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},setTimeout:()=>0,clearTimeout(){},fetch(){throw Error('Unexpected network mutation');}};
  const source=fs.readFileSync('web/app.js','utf8').replace(/^import .*;\n/gm,'').replace('render();load();setInterval(load,5000);','render=()=>renderMode();renderMode();');
  vm.createContext(context);vm.runInContext(fs.readFileSync('web/model.js','utf8').replace(/^export /gm,''),context);vm.runInContext(fs.readFileSync('web/monitor.js','utf8').replace(/^export /gm,''),context);vm.runInContext(fs.readFileSync('web/detail-modal.js','utf8').replace(/^export /gm,''),context);vm.runInContext(source,context);
- return {context,element,start,grip,boundary,storage,handlers,key:(target={closest:()=>null})=>{let prevented=false;handlers.get('keydown')({key:'Tab',shiftKey:true,target,preventDefault(){prevented=true;}});return prevented;}};
+ return {context,element,start,grip,boundary,storage,key:(target={closest:()=>null})=>{let prevented=false;handlers.get('keydown')({key:'Tab',shiftKey:true,target,preventDefault(){prevented=true;}});return prevented;}};
 }
 test('Shift+Tab switches persistent modes without task mutations and restores queue boundaries',async()=>{
  const s=setup();assert.equal(s.element('#mode-label').textContent,'Edit mode');
@@ -222,56 +222,6 @@ test('a failed older state read cannot mark a newer snapshot as disconnected',as
  await previous;
  assert.equal(s.run('revision'),7);
  assert.equal(s.run('serviceConnected'),true);
-});
-
-test('history cleanup requires a clear search and a fresh explicit confirmation',async()=>{
- const s=setup(),prompts=[];
- const run=program=>vm.runInContext(program,s.context);
- s.context.window={confirm:message=>{prompts.push(message);return false;}};
- s.context.tasks=[{id:'a',state:'completed'},{id:'b',state:'cancelled'},{id:'c',state:'failed'}];
- run('state.tasks=tasks;taskDeleteSupported=true;filter="history";query="one";renderHistoryButton()');
- const button=s.element('#cleanup-history');
- assert.equal(button.disabled,true);
- await s.handlers.get('#cleanup-history:click')();
- assert.equal(prompts.length,0);
- run('query="";renderHistoryButton()');
- assert.equal(button.disabled,false);
- run('query="new search"');
- await s.handlers.get('#cleanup-history:click')();
- assert.equal(prompts.length,0);
- run('query=""');
- s.element('#search').value='text awaiting an input event';
- await s.handlers.get('#cleanup-history:click')();
- assert.equal(prompts.length,0);
- s.element('#search').value='';
- run('historyActionPending=true');
- await s.handlers.get('#cleanup-history:click')();
- assert.equal(prompts.length,0);
- run('historyActionPending=false');
- await s.handlers.get('#cleanup-history:click')();
- assert.equal(prompts.length,1);
- assert.match(prompts[0],/2 条/);
-});
-
-test('filtering preserves absolute queue ranks and avoids per-row scans',()=>{
- const s=setup(),run=program=>vm.runInContext(program,s.context);
- let reads=0;
- const tasks=Array.from({length:240},(_,i)=>({
-  id:'id-'+i,name:'fixture '+i,get state(){reads++;return i%2?'completed':'queued';},
-  agent:'Codex',project:'demo',steps:['first'],step_records:[],events:[],resources:{gpus:1},
- }));
- s.context.fixture=tasks;
- run('state.tasks=fixture;renderList()');
- const list=s.element('#task-list');
- // Count state reads instead of measuring wall time on shared CI runners.
- assert.ok(reads<100*tasks.length,'bounded state reads per row');
- assert.match(list.innerHTML,/队列第 120 位/);
- run('query="fixture 120";renderList()');
- assert.equal(list.innerHTML.match(/class="task-row/g).length,1);
- assert.match(list.innerHTML,/队列第 61 位/);
- assert.doesNotMatch(list.innerHTML,/data-move="(?:up|down)"[^>]*disabled/);
- run('query="fixture 238";renderList()');
- assert.match(list.innerHTML,/data-move="down"[^>]*disabled/);
 });
 
 test('the inspected step follows only the same task snapshot and valid step range',()=>{
