@@ -74,6 +74,10 @@ try:
   page.locator('#search').fill('');page.locator('#search').focus();page.keyboard.press('Shift+Tab')
   expect(page.locator('#interaction-mode')).to_have_attribute('aria-pressed','false')
   page.set_viewport_size({'width':1440,'height':1100})
+  # The overall count remains visible when another filter is active.
+  page.locator('[data-filter="history"]').click()
+  audit=page.evaluate(AUDIT);assert not audit['failures'],audit
+  page.locator('[data-filter="all"]').click()
   page.locator('#integration').click();expect(page.locator('#integration-dialog')).to_be_visible()
   audit=page.evaluate(AUDIT);assert not audit['failures'],audit
   page.keyboard.press('Escape');expect(page.locator('#integration-dialog')).not_to_be_visible()

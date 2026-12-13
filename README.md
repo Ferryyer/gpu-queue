@@ -55,6 +55,12 @@ For another release, substitute its exact file name. A matching digest confirms 
 
 In the web console, select a step to see the end of its recent output. Scroll up or select text to read at your own pace. When the service rotates the log excerpt, **旧片段** marks the earlier text still on screen. Choose **查看最新** to return to the latest output. Task status keeps updating.
 
+## 搜索与清理历史
+
+网页搜索会在输入法选词完成后筛选列表。队列中的排位始终按完整队列计算。批量清理会处理所有符合条件的历史记录，因此搜索期间该按钮不可用。清空搜索后，请核对确认框中的总数。
+
+Search filters the list after you finish composing text. Queue positions still reflect the full queue. Bulk cleanup covers all eligible history records, so it stays disabled during a search. Clear the search and review the total before confirming.
+
 ## 安装 Agent Skill（开发与运维辅助）
 
 ```sh
