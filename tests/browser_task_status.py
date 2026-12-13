@@ -70,6 +70,28 @@ def replay(browser_name):
             expect(target).to_contain_text('Synthetic training error')
             expect(target).not_to_contain_text('等待 GPU 执行入口领取任务')
 
+        page.locator('[data-filter="all"]').click()
+        task.update(steps=['prepare', 'train', 'report'], stage=1,
+                    step_records=[{'state': 'completed'}, {'state': 'running', 'log': 'partial log'}])
+        for state in ('execution_unknown', 'blocked'):
+            task.update(state=state, phase='等待原任务回执')
+            page.locator('#refresh').click()
+            expect(detail.locator('.pipeline-step.unknown')).to_have_count(2)
+            expect(detail.locator('.pipeline-step.done')).to_have_count(1)
+            expect(detail.locator('.pipeline')).not_to_contain_text('执行失败')
+            expect(row.locator('.mini-step.unknown')).to_have_count(2)
+            expect(detail.locator('[data-detail-start]')).to_have_count(0)
+        detail.locator('[data-step="1"]').click()
+        expect(detail.locator('.log-box')).to_contain_text('partial log')
+        for state, label in [('stopping', '等待停止确认'), ('stopped', '已停止'),
+                             ('interrupted', '已中断'), ('failed', '执行失败')]:
+            task.update(state=state, phase=label)
+            page.locator('#refresh').click()
+            expect(detail.locator('[data-step="1"] .step-top')).to_contain_text(label)
+            expect(detail.locator('.log-box')).to_contain_text('partial log')
+        detail.locator('[data-detail-tab="overview"]').click()
+        task.update(steps=['train'], stage=0, step_records=[])
+
         legacy = 'CPU 准备检查通过，等待你在网页点击开始'
         task.update(state='ready', events=[legacy], checks=[
             '代码快照已校验', '输入路径已检查', '执行入口已检查', 'GPU 兼容性将在运行时验证',

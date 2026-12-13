@@ -57,3 +57,57 @@ test('blocked detail confirms the displayed attempt and keeps the pending reason
   assert.doesNotMatch(s.element('#detail').innerHTML,/data-detail-stop=/);
  }
 });
+
+test('missing receipts cannot manufacture a success, failure or skipped step',()=>{
+ const s=setup();
+ const task={id:'fixture',stage:1,steps:['prepare','work','report'],step_records:[]};
+ s.context.task=task;
+ const states=()=>Array.from(vm.runInContext('task.steps.map((_,i)=>stepState(task,i))',s.context));
+ for(const state of ['blocked','execution_unknown']){
+  Object.assign(task,{state,step_records:[]});
+  assert.deepEqual(states(),['unknown','unknown','unknown']);
+  task.step_records=[{state:'completed'},{state:'running'}];
+  assert.deepEqual(states(),['done','unknown','unknown']);
+ }
+ task.state='stopping';
+ assert.deepEqual(states(),['done','stopping','unknown']);
+ task.state='stopped';
+ assert.deepEqual(states(),['done','stopped','skipped']);
+ task.state='interrupted';
+ assert.deepEqual(states(),['done','interrupted','skipped']);
+ task.state='failed';
+ assert.deepEqual(states(),['done','failed','skipped']);
+ task.state='cancelled';
+ task.step_records=[];
+ assert.deepEqual(states(),['skipped','skipped','skipped']);
+ task.state='completed';
+ assert.deepEqual(states(),['done','done','done']);
+});
+
+test('detail reconciles stale running records and counts only confirmed steps without sending actions',()=>{
+ const s=setup();
+ const task={id:'fixture',name:'Synthetic',agent:'Codex',resources:{gpus:1},events:[],checks:[],
+  state:'execution_unknown',stage:1,steps:['first','second','third'],
+  step_records:[{state:'completed'},{state:'running',log:'partial output'}],failureReason:'<missing>'};
+ s.context.task=task;
+ const detail=()=>{
+  vm.runInContext('state.tasks=[task];state.selected=task.id;renderDetail()',s.context);
+  return s.element('#detail').innerHTML;
+ };
+ let html=detail();
+ assert.match(html,/1 \/ 3 已完成/);
+ assert.match(html,/状态待核查/);
+ assert.doesNotMatch(html,/执行失败|正在执行|未执行|data-detail-start|<missing>/);
+ task.state='stopping';
+ html=detail();
+ assert.match(html,/等待停止确认/);
+ assert.doesNotMatch(html,/已停止|正在执行|执行失败/);
+ task.state='interrupted';
+ html=detail();
+ assert.match(html,/已中断/);
+ assert.match(html,/&lt;missing&gt;/);
+ assert.doesNotMatch(html,/执行失败|<missing>/);
+ task.state='completed';
+ task.step_records=[];
+ assert.match(detail(),/3 \/ 3 已完成/);
+});
