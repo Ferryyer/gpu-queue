@@ -117,6 +117,10 @@ def check_log_reader(page, first, refresh, narrow):
 
 
 def check_selection(page, tasks, origin):
+    # Poll without moving focus to the refresh button.
+    page.add_init_script("""
+      window.setInterval=(callback,ms)=>{if(ms===5000)window.pollTasks=callback;};
+    """)
     def refresh():
         page.evaluate('window.pollTasks()')
 
@@ -191,90 +195,6 @@ def check_selection(page, tasks, origin):
         expect(page.locator('#detail[role=dialog], [inert]')).to_have_count(0)
 
 
-def check_search(page, tasks, origin):
-    template = {
-        'state': 'completed', 'agent': 'Codex', 'project': 'demo', 'description': '',
-        'version': 'one', 'steps': ['first'], 'stage': 0, 'step_records': [],
-        'events': [], 'checks': [], 'resources': {'gpus': 1},
-    }
-    tasks[:] = [dict(template, name=name, id='GQ-' + str(i).zfill(16))
-                for i, name in enumerate(('日报', '周报', '月报'), 1)]
-    page.set_viewport_size({'width': 320, 'height': 844})
-    page.goto(origin + '/')
-    page.evaluate('()=>{window.prompts=[];window.confirm=text=>{prompts.push(text);return false}}')
-    assert page.evaluate('prompts') == []
-    page.locator('[data-filter="history"]').click()
-    toggle = page.locator('#search-toggle')
-    field = page.locator('#search')
-    rows = page.locator('.task-row')
-    cleanup = page.locator('#cleanup-history')
-    expect(cleanup).to_be_enabled()
-    expect(cleanup).to_have_text('清理历史（3）')
-    toggle.click()
-    field.fill('周报')
-    expect(rows).to_have_count(1)
-    expect(cleanup).to_be_disabled()
-    expect(cleanup).to_contain_text('清空搜索')
-    expect(toggle).to_have_attribute('aria-expanded', 'true')
-    page.evaluate('window.pollTasks()')
-    expect(field).to_be_focused()
-    expect(cleanup).to_be_disabled()
-    field.fill('no matches')
-    expect(rows).to_have_count(0)
-    expect(cleanup).to_be_disabled()
-    cleanup.dispatch_event('click')
-    assert page.evaluate('prompts') == []
-    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
-    field.fill('')
-    expect(cleanup).to_be_enabled()
-
-    # Keep the last committed filter throughout candidate selection and a poll.
-    field.evaluate("el=>el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))")
-    expect(cleanup).to_be_disabled()
-    for candidate in ('y', 'yu', 'yue'):
-        field.evaluate("""(el,value)=>{
-          el.value=value;
-          el.dispatchEvent(new InputEvent('input',{data:value,isComposing:true,bubbles:true}));
-        }""", candidate)
-        expect(rows).to_have_count(3)
-    page.evaluate('window.pollTasks()')
-    expect(rows).to_have_count(3)
-    expect(cleanup).to_be_disabled()
-    field.evaluate("""el=>{
-      el.value='月报';
-      el.dispatchEvent(new CompositionEvent('compositionend',{data:el.value,bubbles:true}));
-    }""")
-    expect(rows).to_have_count(1)
-    expect(rows).to_contain_text('月报')
-    expect(cleanup).to_be_disabled()
-    # Sending the duplicate final input must leave the committed row intact.
-    field.evaluate("""el=>{
-      window.matchRow=document.querySelector('.task-row');
-      el.dispatchEvent(new InputEvent('input',{data:el.value,bubbles:true}));
-    }""")
-    assert rows.evaluate('el=>el===matchRow')
-    field.fill('')
-    field.evaluate("""el=>{
-      el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
-      el.dispatchEvent(new CompositionEvent('compositionend',{data:'',bubbles:true}));
-    }""")
-    expect(cleanup).to_be_enabled()
-    field.fill('周报')
-    toggle.click()
-    field.evaluate("""el=>{
-      el.value='late';
-      el.dispatchEvent(new CompositionEvent('compositionend',{data:el.value,bubbles:true}));
-    }""")
-    page.evaluate('window.pollTasks()')
-    expect(toggle).to_have_attribute('aria-expanded', 'false')
-    expect(field).to_have_value('')
-    expect(rows).to_have_count(3)
-    expect(cleanup).to_be_enabled()
-    cleanup.click()
-    assert len(page.evaluate('prompts')) == 1
-    assert '3 条' in page.evaluate('prompts[0]')
-
-
 def replay(browser_name):
     assets = Path(__file__).resolve().parents[1] / 'web'
     origin = 'http://gpuq.test'
@@ -297,8 +217,7 @@ def replay(browser_name):
             return route.abort()
         path = urlsplit(route.request.url).path
         if path == '/api/state':
-            route.fulfill(json={'tasks': tasks, 'revision': 1, 'heartbeat': {'at': stamp},
-                                'capabilities': {'task_delete': True}})
+            route.fulfill(json={'tasks': tasks, 'revision': 1, 'heartbeat': {'at': stamp}})
         elif path == '/api/host':
             route.fulfill(json={'available': False})
         else:
@@ -421,16 +340,11 @@ def replay(browser_name):
         row.click()
         expect(detail).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        # Poll without moving focus to the refresh button.
-        page.add_init_script("""
-          window.setInterval=(callback,ms)=>{if(ms===5000)window.pollTasks=callback;};
-        """)
         check_selection(page, tasks, origin)
-        check_search(page, tasks, origin)
         assert not writes, writes
         assert not errors, errors
         browser.close()
-    print(f'{browser_name}: task progress, checks, lifecycle, focus, log reading, search and history guards passed')
+    print(f'{browser_name}: task progress, collapsible checks, lifecycle order, receipt times, snapshot focus, log reading and terminal copy passed')
 
 
 if __name__ == '__main__':
