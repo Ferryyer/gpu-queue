@@ -1,4 +1,5 @@
 """Isolated submission boundaries and durable local control regressions."""
+import contextlib
 from contextlib import redirect_stdout
 from copy import deepcopy
 import hashlib
@@ -162,10 +163,11 @@ class TracedStore(Store):
         self.statements = []
         super().__init__(root)
 
+    @contextlib.contextmanager
     def connect(self):
-        db = super().connect()
-        db.set_trace_callback(self.statements.append)
-        return db
+        with super().connect() as db:
+            db.set_trace_callback(self.statements.append)
+            yield db
 
 
 class LocalControlFixture(unittest.TestCase):

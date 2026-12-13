@@ -6,7 +6,6 @@ let hostSnapshot=null,hostRequest=null;
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 let state={tasks:[],selected:new URL(location.href).searchParams.get('task')},revision=0,heartbeat=null,filter='all',query='',detailTab='overview',selectedStep=null,dragId=null,touchDrag=false,busy=false,timer,stopTarget=null;
 let serviceConnected=false,taskDeleteSupported=false,historyActionPending=false;
-let composingSearch=false;
 let openChecksTask=null,versionTarget=null,versionPending=false;
 const narrowDetail=matchMedia('(max-width:800px)');
 let detailReturn=null;
@@ -297,39 +296,10 @@ function renderResource(){
  else if(pending)label=pending+' 份已有申请等待就绪';
  $('.resource-title div>span').innerHTML=(count?'<i class="green-dot"></i> ':'')+label;
  $('#schedule-label').textContent=state.tasks.filter(t=>group(t)==='running').length>1?'● 复用资源 · 并行中':'● 按顺序执行';$('#schedule-hint').textContent='设备互不重叠且满足显存与负载条件时，最多并行 2 个 GPU 任务';$('#connection-note').innerHTML=`<span>${online?'◈':'◷'}</span><span>${heartbeat?.error&&heartbeat.feishu_auth?.state!=='blocked'?esc(heartbeat.error):online?'服务器已连接。提交只进入待启动列表；点击开始后才会复用或申请 GPU。':'等待服务器同步。启动指令会持久保存，服务连接后再处理。'}${heartbeat?' · 最近同步 '+date(heartbeat.at):''}</span>`;}
-function matches(t,status,term){
- if(filter==='queue'&&!['queued','running'].includes(status))return false;
- if(filter==='ready'&&t.state!=='ready')return false;
- if(filter==='history'&&!['failed','completed','stopped'].includes(status))return false;
- return !term||[t.name,t.project,t.agent,t.id].join(' ').toLowerCase().includes(term);
-}
+function matches(t){return (!query||`${t.name} ${t.project} ${t.agent} ${t.id}`.toLowerCase().includes(query.toLowerCase()))&&(filter==='all'||filter==='queue'&&['queued','running'].includes(group(t))||filter==='ready'&&t.state==='ready'||filter==='history'&&['failed','completed','stopped'].includes(group(t)));}
 function renderList(){
- const positions=new Map(),groups=new Map(),term=query.toLowerCase();
- rowSnapshots=new Map();
- for(const task of state.tasks){
-  rowSnapshots.set(task.id,taskSnapshot(task));
-  // Ranks and move boundaries belong to the full queue, even during a search.
-  if(reorderable(task))positions.set(task.id,positions.size+1);
-  const status=group(task);
-  if(!matches(task,status,term))continue;
-  if(!groups.has(status))groups.set(status,[]);
-  groups.get(status).push(task);
- }
- renderHistoryButton();
- let html='';
- for(const [status,title,caption] of [['running','正在运行','流程成功后自动衔接'],['queued','执行队列','仅已批准的任务会运行'],['ready','待你启动','准备完成后，由你决定'],['failed','需要处理','已有产物保留，不自动重跑'],['stopped','已归档','已有快照和产物保留'],['completed','已完成','结果已保存']]){
-  const tasks=groups.get(status);
-  if(!tasks)continue;
-  html+=`<div class="section-label"><span>${title}<span class="count">${tasks.length}</span></span><span class="caption">${caption}</span></div>`;
-  for(const t of tasks){
-   const pos=positions.get(t.id);
-   html+=`<article class="task-row ${t.id===state.selected?'selected':''}" data-id="${t.id}" tabindex="0" aria-label="${esc(t.name)}，${esc(taskLabel(t))}">${reorderable(t)?'<button class="grip" draggable="true" aria-label="拖动排序，或使用上下方向键">⠿</button>':`<span class="task-mark ${group(t)}">${group(t)==='running'?'◉':group(t)==='failed'?'!':t.state==='completed'?'✓':'◇'}</span>`}<div class="task-copy"><div class="task-heading"><span class="task-title">${esc(t.name)}</span><span class="agent ${esc(t.agent.toLowerCase())}">${esc(t.agent)}</span></div><div class="task-subtitle">${esc(t.project)} · ${t.id.slice(0,11)}</div>${taskEvidence(t)}<div class="mini-steps">${t.steps.map((s,i)=>`${i?'<span class="arrow">→</span>':''}<span class="mini-step ${stepState(t,i)}">${stepState(t,i)==='done'?'✓ ':''}${esc(s)}</span>`).join('')}</div>${trainingBar(t)}</div><div class="task-right">${badge(t)}${t.state==='ready'?`<button class="small-start" data-start="${t.id}">开始 →</button>`:reorderable(t)?`<span class="queue-position">队列第 ${pos} 位</span><div class="reorder-buttons"><button data-move="up" aria-label="向前移动" ${pos===1?'disabled':''}>↑</button><button data-move="down" aria-label="向后移动" ${pos===positions.size?'disabled':''}>↓</button></div>`:`<span class="queue-position">${esc(t.elapsed)}</span>`}</div></article>`;
-  }
- }
- $('#task-list').innerHTML=html||`<div class="empty">${state.tasks.length?'没有符合条件的任务。':'任务队列为空。'}<br>${state.tasks.length?'试试其他筛选条件。':'让 Codex 或 Claude 准备任务并通过 gpuq submit 提交。'}</div>`;
- bindRows();
- renderMode();
-}
+ rowSnapshots=new Map(state.tasks.map(task=>[task.id,taskSnapshot(task)]));
+ renderHistoryButton();let html='';for(const [status,title,caption]of [['running','正在运行','流程成功后自动衔接'],['queued','执行队列','仅已批准的任务会运行'],['ready','待你启动','准备完成后，由你决定'],['failed','需要处理','已有产物保留，不自动重跑'],['stopped','已归档','已有快照和产物保留'],['completed','已完成','结果已保存']]){const tasks=state.tasks.filter(t=>group(t)===status&&matches(t));if(!tasks.length)continue;html+=`<div class="section-label"><span>${title}<span class="count">${tasks.length}</span></span><span class="caption">${caption}</span></div>`;for(const t of tasks){const queue=state.tasks.filter(reorderable),pos=queue.findIndex(x=>x.id===t.id)+1;html+=`<article class="task-row ${t.id===state.selected?'selected':''}" data-id="${t.id}" tabindex="0" aria-label="${esc(t.name)}，${esc(taskLabel(t))}">${reorderable(t)?'<button class="grip" draggable="true" aria-label="拖动排序，或使用上下方向键">⠿</button>':`<span class="task-mark ${group(t)}">${group(t)==='running'?'◉':group(t)==='failed'?'!':t.state==='completed'?'✓':'◇'}</span>`}<div class="task-copy"><div class="task-heading"><span class="task-title">${esc(t.name)}</span><span class="agent ${esc(t.agent.toLowerCase())}">${esc(t.agent)}</span></div><div class="task-subtitle">${esc(t.project)} · ${t.id.slice(0,11)}</div>${taskEvidence(t)}<div class="mini-steps">${t.steps.map((s,i)=>`${i?'<span class="arrow">→</span>':''}<span class="mini-step ${stepState(t,i)}">${stepState(t,i)==='done'?'✓ ':''}${esc(s)}</span>`).join('')}</div>${trainingBar(t)}</div><div class="task-right">${badge(t)}${t.state==='ready'?`<button class="small-start" data-start="${t.id}">开始 →</button>`:reorderable(t)?`<span class="queue-position">队列第 ${pos} 位</span><div class="reorder-buttons"><button data-move="up" aria-label="向前移动" ${pos===1?'disabled':''}>↑</button><button data-move="down" aria-label="向后移动" ${pos===queue.length?'disabled':''}>↓</button></div>`:`<span class="queue-position">${esc(t.elapsed)}</span>`}</div></article>`;}}$('#task-list').innerHTML=html||`<div class="empty">${state.tasks.length?'没有符合条件的任务。':'任务队列为空。'}<br>${state.tasks.length?'试试其他筛选条件。':'让 Codex 或 Claude 准备任务并通过 gpuq submit 提交。'}</div>`;bindRows();renderMode();}
 function versionDetails(task){
  if(!task.latest_task_id)return '';
  const link=(label,id)=>state.tasks.some(t=>t.id===id)&&id!==task.id
@@ -579,16 +549,11 @@ function lifecycle(task) {
   '<p class="notice">暂无生命周期记录</p>';
 }
 const canCleanup=task=>task.review_closed===true||['completed','cancelled'].includes(task.state);
-// Cleanup always covers the full history. Never offer it on a partial list.
-function searching(){
- return Boolean(composingSearch||query||$('#search').value);
-}
 function renderHistoryButton(){
  const button=$('#cleanup-history'),count=state.tasks.filter(canCleanup).length;
  button.hidden=filter!=='history'||!taskDeleteSupported||!count;
- const filtered=searching();
- button.disabled=historyActionPending||filtered;
- button.textContent=filtered?'清空搜索后可批量清理':`清理历史（${count}）`;
+ button.disabled=historyActionPending;
+ button.textContent=`清理历史（${count}）`;
 }
 async function updateHistory(action){
  historyActionPending=true;
@@ -613,9 +578,8 @@ async function deleteRecord(task){
  });
 }
 $('#cleanup-history').addEventListener('click',async()=>{
- if(!taskDeleteSupported||filter!=='history'||historyActionPending||searching())return;
  const ids=state.tasks.filter(canCleanup).map(task=>task.id);
- if(!ids.length||!window.confirm(`清理 ${ids.length} 条已完成、已取消或已异常结案的任务记录？日志与产物保留。`))return;
+ if(historyActionPending||!ids.length||!window.confirm(`清理 ${ids.length} 条已完成、已取消或已异常结案的任务记录？日志与产物保留。`))return;
  let expectedRevision=revision;
  await updateHistory(async()=>{
   for(let offset=0;offset<ids.length;offset+=250){
@@ -691,33 +655,7 @@ function select(id){
 function bindRows(){$$('.task-row').forEach(row=>{const id=row.dataset.id;row.addEventListener('click',event=>{if(!event.target.closest('button'))select(id);});row.addEventListener('keydown',event=>{if(event.target===row&&['Enter',' '].includes(event.key)){event.preventDefault();select(id);}});row.querySelector('[data-start]')?.addEventListener('click',()=>start(id));row.querySelectorAll('[data-move]').forEach(button=>button.addEventListener('click',()=>move(id,button.dataset.move)));const grip=row.querySelector('.grip');if(!grip)return;grip.addEventListener('keydown',event=>{if(['ArrowUp','ArrowDown'].includes(event.key)){event.preventDefault();move(id,event.key==='ArrowUp'?'up':'down');}});grip.addEventListener('dragstart',event=>{dragId=id;event.dataTransfer.effectAllowed='move';event.dataTransfer.setData('text/plain',id);row.classList.add('dragging');});grip.addEventListener('dragend',()=>{dragId=null;$$('.drop-target,.dragging').forEach(el=>el.classList.remove('drop-target','dragging'));});row.addEventListener('dragover',event=>{if(!dragId||dragId===id)return;event.preventDefault();row.classList.add('drop-target');});row.addEventListener('dragleave',()=>row.classList.remove('drop-target'));row.addEventListener('drop',event=>{event.preventDefault();const source=dragId;dragId=null;requestReorder(source,id);});let touch=null;grip.addEventListener('pointerdown',event=>{if(interactionMode==='auto'||event.pointerType==='mouse')return;touchDrag=true;touch={y:event.clientY,moved:false,target:null};grip.setPointerCapture(event.pointerId);});grip.addEventListener('pointermove',event=>{if(!touch)return;if(Math.abs(event.clientY-touch.y)>7)touch.moved=true;if(!touch.moved)return;event.preventDefault();$$('.drop-target').forEach(el=>el.classList.remove('drop-target'));const over=document.elementFromPoint(event.clientX,event.clientY)?.closest('.task-row');touch.target=over?.querySelector('.grip')&&over.dataset.id!==id?over.dataset.id:null;if(touch.target)over.classList.add('drop-target');});grip.addEventListener('pointerup',()=>{const target=touch?.moved&&touch.target;touch=null;touchDrag=false;$$('.drop-target').forEach(el=>el.classList.remove('drop-target'));if(target)requestReorder(id,target);});grip.addEventListener('pointercancel',()=>{touch=null;touchDrag=false;});});}
 async function copy(text){try{await navigator.clipboard.writeText(text);toast('已复制');}catch{toast('当前浏览器不支持复制');}}
 function setFilter(next){filter=next;$$('[data-filter]').forEach(b=>b.classList.toggle('active',b.dataset.filter===filter));$$('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===(['queue','history'].includes(filter)?filter:'all')));renderList();}
-$$('[data-filter]').forEach(b=>b.addEventListener('click',()=>setFilter(b.dataset.filter)));$$('[data-nav]').forEach(b=>b.addEventListener('click',()=>setFilter(b.dataset.nav)));$('.brand').addEventListener('click',e=>{e.preventDefault();setFilter('all');});
-const search=$('#search'),searchWrap=$('#search-wrap'),searchToggle=$('#search-toggle');
-function commitSearch(event){
- // A late IME event after closing the field must not reinstate a filter.
- if(searchWrap.hidden){search.value='';return;}
- if(event.type==='compositionend')composingSearch=false;
- if(composingSearch)return;
- if(event.isComposing||query===search.value){renderHistoryButton();return;}
- query=search.value;
- renderList();
-}
-searchToggle.addEventListener('click',()=>{
- searchWrap.hidden=!searchWrap.hidden;
- searchToggle.setAttribute('aria-expanded',String(!searchWrap.hidden));
- if(!searchWrap.hidden){search.focus();return;}
- composingSearch=false;
- query=search.value='';
- renderList();
-});
-search.addEventListener('compositionstart',()=>{
- if(searchWrap.hidden)return;
- composingSearch=true;
- renderHistoryButton();
-});
-search.addEventListener('compositionend',commitSearch);
-search.addEventListener('input',commitSearch);
-for(const id of ['refresh','refresh-icon'])$('#'+id).addEventListener('click',load);$('#integration').addEventListener('click',()=>$('#integration-dialog').showModal());for(const id of ['close-dialog','close-dialog-bottom'])$('#'+id).addEventListener('click',()=>$('#integration-dialog').close());
+$$('[data-filter]').forEach(b=>b.addEventListener('click',()=>setFilter(b.dataset.filter)));$$('[data-nav]').forEach(b=>b.addEventListener('click',()=>setFilter(b.dataset.nav)));$('.brand').addEventListener('click',e=>{e.preventDefault();setFilter('all');});$('#search-toggle').addEventListener('click',()=>{$('#search-wrap').hidden=!$('#search-wrap').hidden;if(!$('#search-wrap').hidden)$('#search').focus();else{query='';$('#search').value='';renderList();}});$('#search').addEventListener('input',event=>{query=event.target.value;renderList();});for(const id of ['refresh','refresh-icon'])$('#'+id).addEventListener('click',load);$('#integration').addEventListener('click',()=>$('#integration-dialog').showModal());for(const id of ['close-dialog','close-dialog-bottom'])$('#'+id).addEventListener('click',()=>$('#integration-dialog').close());
 $('#confirm-stop').addEventListener('click',confirmStop);$('#cancel-stop').addEventListener('click',()=>{$('#stop-dialog').close();stopTarget=null;});
 $('#stop-dialog').addEventListener('cancel',event=>{if($('#cancel-stop').disabled)event.preventDefault();else stopTarget=null;});
 function renderMode(){
