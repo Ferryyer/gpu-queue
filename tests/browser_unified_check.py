@@ -17,10 +17,25 @@ try:
         browser = p.chromium.launch(args=['--no-sandbox'])
         page = browser.new_page(viewport={'width':1440,'height':1000})
         errors=[]; page.on('pageerror', lambda e: errors.append(str(e)))
+        control_posts = []
+
+        def block_control(route):
+            control_posts.append(route.request.method)
+            route.abort()
+
+        page.route('**/api/tasks/*/stop', block_control)
         sampled=time.time()-35
         auth_blocked=False
         def state(route):
             data=route.fetch().json()
+            # The cloud fixture has no local control actions. Supply only the
+            # display fields needed to open and cancel a nested confirmation.
+            running = next(task for task in data['tasks'] if task['state'] == 'running')
+            running['control_action'] = {
+                'action': 'stop', 'task': running['id'], 'state': running['state'],
+                'digest': running['digest'], 'attempt': {'job': 'example-run'},
+                'actor': {'account': 'fixture'},
+            }
             data['heartbeat']['resources']=[dict(id='fixture-gpu',status='online',telemetry=dict(at=sampled,host='fixture-host',gpus=[dict(index=0,name='H100',used_mb=40960,total_mb=81920,utilization=65,temperature_c=61)]))]
             if auth_blocked:
                 data['heartbeat']['feishu_auth'] = dict(state='blocked', code='token_missing',
@@ -117,6 +132,8 @@ try:
         page.keyboard.press('Shift+Tab')
         assert page.evaluate('document.querySelector("#stop-dialog").contains(document.activeElement)')
         page.locator('#cancel-stop').click()
+        expect(page.locator('#stop-dialog')).to_be_hidden()
+        assert not control_posts
         page.keyboard.press('Escape')
         # Resizing back to desktop clears inert/ARIA isolation and page lock.
         page.locator('.task-row').first.focus();page.keyboard.press('Enter')
@@ -139,6 +156,7 @@ try:
         auth_blocked=False
         page.locator('#refresh').click()
         expect(page.locator('#feishu-auth')).to_be_hidden()
+        assert not control_posts
         assert not errors,errors
         browser.close()
         (OUT/'checks.json').write_text(json.dumps({'focusPolls':2,'keyboardActionAfterPoll':True,'widths':[320,390,640,800,1024,1440],'freshnessFailureRecovery':True,'mobileDetail':True,'modalChecks':modal_checks,'nestedStopDialog':True,'resizeClearsIsolation':True,'errors':errors},indent=2))

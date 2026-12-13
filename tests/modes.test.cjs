@@ -223,3 +223,65 @@ test('a failed older state read cannot mark a newer snapshot as disconnected',as
  assert.equal(s.run('revision'),7);
  assert.equal(s.run('serviceConnected'),true);
 });
+
+test('the inspected step follows only the same task snapshot and valid step range',()=>{
+ const s=setup();
+ const run=program=>vm.runInContext(program,s.context);
+ const task={id:'first',digest:'a'.repeat(64),version:'one',name:'Test',state:'running',stage:0,
+  steps:['prepare','compute','report'],step_records:[{log:'one'},{log:'two'},{log:'three'}],
+  events:[],checks:[],resources:{gpus:1},agent:'Codex'};
+ s.context.task=task;
+ run('state.tasks=[task];state.selected=task.id;renderDetail();selectedStep=2;detailTab="logs";renderDetail()');
+ const panel=s.element('#detail');
+ assert.match(panel.innerHTML,/class="log-box">three/);
+ task.stage=1;
+ run('renderDetail()');
+ assert.equal(run('selectedStep'),2);
+ task.steps=['prepare','compute'];
+ run('renderDetail()');
+ assert.equal(run('selectedStep'),null);
+ assert.match(panel.innerHTML,/class="log-box">two/);
+ for(const key of ['id','digest','version']){
+  run('selectedStep=0;detailTab="logs";renderDetail()');
+  task[key]+='b';
+  run('state.selected=task.id;renderDetail()');
+  assert.equal(run('detailTab'),'overview');
+  assert.equal(run('selectedStep'),null);
+  assert.equal(run('renderedStep'),1);
+ }
+});
+
+test('the log fallback labels task-level output and keeps it separate from step output',()=>{
+ const s=setup();
+ const task={state:'failed',step_records:[{log:'specific'}],entry_log:'<entry>',stop_log:'stopped'};
+ s.context.task=task;
+ const logs=index=>vm.runInContext('detailTab="logs";detailContent(task,'+index+')',s.context);
+ assert.match(logs(0),/specific/);
+ assert.doesNotMatch(logs(0),/entry/);
+ assert.match(logs(1),/任务入口日志：\n&lt;entry&gt;\n\n停止操作日志：\nstopped/);
+ assert.doesNotMatch(logs(1),/specific|<entry>/);
+});
+
+test('a refreshed detail action can regain focus only on the same snapshot',()=>{
+ const s=setup(),focus=[];
+ const run=program=>vm.runInContext(program,s.context);
+ const task={id:'first',digest:'a'.repeat(64),name:'One',state:'ready',stage:0,steps:['step'],
+  step_records:[],events:[],checks:[],resources:{gpus:1},agent:'Codex'};
+ Object.assign(s.context,{task,scrollX:0,scrollY:0,window:{scrollTo(){}}});
+ s.context.document.activeElement={
+  dataset:{detailStart:task.id},isConnected:false,
+  closest:key=>key==='#detail'?s.element('#detail'):null,
+  matches:()=>false,hasAttribute:()=>false,
+ };
+ for(const selector of ['[data-detail-start]','#detail h2','#refresh']){
+  s.element(selector).focus=()=>focus.push(selector);
+ }
+ run('state.tasks=[task];state.selected=task.id;renderDetail();preserveContext(renderDetail)');
+ assert.deepEqual(focus,['[data-detail-start]']);
+ task.digest='b'.repeat(64);
+ run('preserveContext(renderDetail)');
+ assert.equal(focus.at(-1),'#detail h2');
+ task.id='second';
+ run('state.selected=task.id;preserveContext(renderDetail)');
+ assert.deepEqual(focus,['[data-detail-start]','#detail h2','#detail h2']);
+});
