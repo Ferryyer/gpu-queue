@@ -1,14 +1,14 @@
 # 个人 GPU 任务台
 
-网页、启动授权、队列顺序和调度服务都在本人服务器，日常使用不连接 chatgpt.site。代码快照、输入校验和逐步执行规则继续有效。
+启动授权、队列顺序和调度服务都在本人服务器，通过 Inspire Queue app 的「任务」页查看与操作。**网页端已下线**：访问旧的本地地址只会看到下线说明，任务数据不受影响。代码快照、输入校验和逐步执行规则继续有效。
 
 ## macOS 桌面小面板
 
 运行 `python3 scripts/package-widget.py` 生成 `~/results/gpuq-launcher/GPU任务台-桌面小组件-macOS.zip`。在 Mac 解压并双击“安装桌面小组件.command”，由系统自带 `osacompile` 将源码编译为 `~/Applications/GPU 任务台小组件.app`，使用本机临时签名，创建桌面入口，并启用登录 Mac 后自动打开。无需安装 Python、Node 或 Xcode。
 
-已安装的小面板可直接双击新版包中的“开启开机自启动.command”；关闭用“关闭开机自启动.command”。自启动使用本人的 `~/Library/LaunchAgents/work.markflow.gpuqueue.widget.linlishuo.autostart.plist`，仅在图形桌面登录时打开一次应用，没有 KeepAlive，不会在手动退出后反复拉起。关闭自启动不退出面板、不停止服务器任务。卸载前先关闭自启动，再删除应用和桌面入口。自动打开只连接、显示状态，GPU 任务继续等待网页“开始”授权。实现依据见 [Apple LaunchAgent 说明](https://github.com/apple-oss-distributions/launchd/blob/main/man/launchd.plist.5)。
+已安装的小面板可直接双击新版包中的“开启开机自启动.command”；关闭用“关闭开机自启动.command”。自启动使用本人的 `~/Library/LaunchAgents/work.markflow.gpuqueue.widget.linlishuo.autostart.plist`，仅在图形桌面登录时打开一次应用，没有 KeepAlive，不会在手动退出后反复拉起。关闭自启动不退出面板、不停止服务器任务。卸载前先关闭自启动，再删除应用和桌面入口。自动打开只连接、显示状态，GPU 任务继续等待本人在 app 中点击“开始”。实现依据见 [Apple LaunchAgent 说明](https://github.com/apple-oss-distributions/launchd/blob/main/man/launchd.plist.5)。
 
-面板可拖动、记忆位置，默认位于普通窗口下方的桌面层，可勾选“置顶”。显示连接状态、运行/排队/待启动数量与当前任务；提供打开完整网页、连接/断开及选择 SSH 配置。SSH 在后台使用本人已有 agent/keychain 凭据；需要本人登录时，点“完成登录”才打开原启动器的登录窗口。面板读取共享的配置路径/端口偏好，不保存密码或私钥。
+面板可拖动、记忆位置，默认位于普通窗口下方的桌面层，可勾选“置顶”。显示连接状态、运行/排队/待启动数量与当前任务；提供打开 app、连接/断开及选择 SSH 配置。SSH 在后台使用本人已有 agent/keychain 凭据；需要本人登录时，点“完成登录”才打开登录窗口。面板读取共享的配置路径/端口偏好，不保存密码或私钥。
 
 状态每约 5 秒从任务台读取，断开仅终止本面板创建的 SSH 子进程，不能关闭由其他窗口维护的连接；退出面板不停止服务器任务。HTTP 请求使用临时私有文件接收，避免大日志响应填满管道卡住窗口。连接状态模型测试覆盖身份核对、已有通道复用、端口冲突、登录回退、断开后的迟到响应与子进程归属。
 
@@ -18,38 +18,18 @@
 
 当前开发服务器为 Linux；已检查脚本语法并测试连接状态逻辑，Mac AppKit 窗口、原生编译与安装仍需首次在 Mac 上验证。原生实现使用 Apple AppKit 与 JavaScript for Automation，开发依据见 [Apple JXA 文档](https://devstreaming-cdn.apple.com/videos/wwdc/2014/306xxjtg7uz13v0/306/306_javascript_for_automation.pdf)。
 
-小面板 1.1.1 同步采用暖纸色与衬线标题，支持模式按钮和面板获得键盘焦点时的 Shift+Tab 切换，保存 Edit / Auto 选择，并传给下次打开的网页。已打开的网页保持自己的模式；小组件切换不会启动任务。
+从 1.1.5 起，面板的“打开 Inspire Queue”按钮启动 Mac app，不再提供仅用于网页的 Edit / Auto 切换。旧版面板的状态显示与连接仍可使用，打开按钮会进入下线说明。
 
 ### 安装包路径无效的修复（1.1.2）
 
 旧更新器可能把 Info-ZIP 输出的中文路径转义当作无效路径。1.1.2 兼容该清单表示，并固定清单命令的 UTF-8 环境，继续执行严格路径白名单和校验和检查。若旧版本已出现此错误，请从 GitHub 下载新版 ZIP，完整解压后双击“安装桌面小组件.command”覆盖安装一次；旧更新器本身无法通过尚未通过的安装流程更新。保留 SSH、位置和自启动偏好。
 
-## macOS 双击打开
+## 在 app 中查看与操作
 
-运行 `python3 scripts/package-launcher.py` 生成 `~/results/gpuq-launcher/GPU任务台-macOS.zip`。解压后把“打开 GPU 任务台.command”放到 Mac 桌面，以后双击即可自动连接并打开浏览器。首次需要本人 SSH 登录时按提示完成；配置不在默认位置时选择已有的 config 文件，之后会记住路径。
+在「服务器」添加本人的 CPU SSH 配置，在「任务」选择运行任务服务的服务器并连接。app 经已有 SSH 会话访问本人的私有 socket，无需本地端口转发或网页密码。关闭 app 或断线不会停止已经启动的任务，也不会重新运行失败步骤。
 
-连接窗口保持打开；关闭不会停止服务器任务。重复双击会复用已经连通的入口，本地端口占用时自动尝试 8791–8799。启动器保留现有 SSH 主机校验，只连接本人的远端网页 socket，不执行 GPU 申请或任务启动。
-
-## 从电脑手动打开
-
-使用已经能登录本人服务器的 SSH 配置。在电脑终端运行并保持窗口打开：
-
-```sh
-ssh -F ~/.ssh/markflow-linlishuo/config -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -L 127.0.0.1:8790:/tmp/gpuq-21005/web.sock markflow-cpu
-```
-
-然后打开 http://127.0.0.1:8790/ 。若本人 SSH 配置保存在其他位置，替换 `-F` 后的文件路径；使用已有的个人登录方式，无需上传私钥或配置网页密码。Windows PowerShell 可把配置路径写成 `$HOME/.ssh/markflow-linlishuo/config`。本地 8790 已占用时，可将转发参数中的 8790 改为 8791，并打开对应地址。
-
-SSH 只负责网页连接，关闭连接不会停止已经启动的任务。服务器恢复后由个人服务监管器重启网页和队列服务，浏览器刷新即可重新连接。断线不会把失败步骤重新运行。
-
-## 网页操作模式
-
-网页采用暖纸色背景、衬线标题与系统界面字体；全部使用本机字体，无需外部字体连接。顶部模式按钮或 **Shift+Tab** 可切换：
-
-- **Edit mode**：手动启动准备好的任务、拖动或用方向键调整已授权队列顺序。
-- **Auto mode**：监看已授权任务按现有调度规则自动执行，锁定启动和排序；日志、结果和停止入口继续可用。切换模式不会批准新任务或改变后台调度策略。
-
-模式选择保存在当前浏览器，刷新后保留。输入框、可编辑区域和弹窗内保留 Shift+Tab 的原生焦点导航。停止任务的确认流程在两个模式下均有效。
+- **编辑模式**：手动启动准备好的任务、调整已授权队列的顺序。
+- **自动监看**：监看已授权任务按现有调度规则执行，锁定启动和排序；日志、结果和停止入口继续可用。切换模式不会批准新任务或改变后台调度策略。
 
 ## 提交与执行
 
@@ -61,7 +41,7 @@ gpuq status
 gpuq doctor
 ```
 
-提交不申请 GPU。本人可在网页对固定版本点击“开始”，或使用下文的飞书对话确认。授权后由调度服务申请或复用资源。多步任务顺序执行，失败即停。已批准且尚未投放的任务可在网页拖动排序。设备 UUID 互不重叠，并持续满足负载、显存和资源类型要求时，最多并行两个 GPU 任务。预计小时用于申请规划，平台回收规则仍适用。
+提交不申请 GPU。本人可在 app 中对固定版本点击“开始”，或使用下文的飞书对话确认。授权后由调度服务申请或复用资源。多步任务顺序执行，失败即停。已批准且尚未投放的任务可在 app 中拖动排序。设备 UUID 互不重叠，并持续满足负载、显存和资源类型要求时，最多并行两个 GPU 任务。预计小时用于申请规划，平台回收规则仍适用。
 
 ### 通过 gpuq-submit 准备短时只读任务
 
@@ -96,13 +76,13 @@ gpuq submit --manifest "$example_dir/short.json" --source Codex
 
 ### 在飞书对话一次确认多个任务
 
-首次启用时，由成员为队列配置专用飞书私有群。在私有的 `~/.config/gpuq/connection.json` 中保留已核对的 `feishu_open_id`，并设置 `approval_chat_id` 为该群的 `oc_…` ID。用现有的 `gpuq auth` 更新“众解深算”Profile 的本人授权。其中新增的 `im:message.group_msg:get_as_user` 用于读取确认消息。该入口只接受队列所需的授权范围，包含代本人发送消息等额外权限的登录会被拒绝。网页继续可用。
+首次启用时，由成员为队列配置专用飞书私有群。在私有的 `~/.config/gpuq/connection.json` 中保留已核对的 `feishu_open_id`，并设置 `approval_chat_id` 为该群的 `oc_…` ID。用现有的 `gpuq auth` 更新“众解深算”Profile 的本人授权。其中新增的 `im:message.group_msg:get_as_user` 用于读取确认消息。该入口只接受队列所需的授权范围，包含代本人发送消息等额外权限的登录会被拒绝。app 继续可用。
 
 1. 在成员的 CPU 服务器执行 `gpuq chat prepare GQ-0000000000000001 GQ-0000000000000002`，示例编号须换成实际待启动任务。将结果中的任务名称、ID、版本摘要、GPU 型号类别、卡数、预计小时和每卡显存逐项展示给成员。一次可列 1 至 20 项。
 2. 成员核对清单后，在配置的飞书群中亲自发送返回的完整 `confirmation_text`，例如 `确认启动 GQB-00000000000000000000000000000000`。批次自准备完成起有效五分钟。
 3. 执行 `gpuq chat confirm <批次编号>` 核验发送者、群、原始消息、有效期和每个任务的固定版本及预算。调度仍由现有队列处理。成功时每项返回独立回执，可用 `gpuq chat receipt <回执编号>` 查询，用 `gpuq status <任务编号>` 查看实际执行进度。
 
-整批核验成功后才写入授权。有任务已通过网页启动、被取消或版本及预算变化时，重新准备待启动清单。重复查询或核验已确认批次会返回原回执。回执记录队列授权时间和飞书消息编号，GPU 申请与执行进度由任务状态记录。
+整批核验成功后才写入授权。有任务已在 app 中启动、被取消或版本及预算变化时，重新准备待启动清单。重复查询或核验已确认批次会返回原回执。回执记录队列授权时间和飞书消息编号，GPU 申请与执行进度由任务状态记录。
 
 ### GPU 验证与 CPU 收尾
 
@@ -114,7 +94,7 @@ gpuq submit --manifest "$example_dir/short.json" --source Codex
 
 ### 在已批准的任务内运行限时预检
 
-通过 `gpuq-submit` 准备任务时，可在清单中设置 `schema_version: 2` 并添加顶层 `smoke`，参照 [两卡任务模板](../examples/smoke.task.template.json)。预检命令由任务提供，沿用 `steps` 的 `argv`、`cwd`、`env` 和 `outputs` 字段，并随代码一同固定。本人在网页点击“开始”或在飞书对话确认后，预检在 GPU 阶段的开头执行，与后续 GPU 步骤共用同一次投放、已批准的卡和预计时长。准备阶段可在 CPU 使用 `gpuq validate`。`timeout_seconds` 默认为 60 秒，可设为 1–120 秒，覆盖预检中所有 rank 的启动和检查。仅识别版本 1 的旧版 `gpuq` 会拒绝版本 2 的清单。
+通过 `gpuq-submit` 准备任务时，可在清单中设置 `schema_version: 2` 并添加顶层 `smoke`，参照 [两卡任务模板](../examples/smoke.task.template.json)。预检命令由任务提供，沿用 `steps` 的 `argv`、`cwd`、`env` 和 `outputs` 字段，并随代码一同固定。本人在 app 中点击“开始”或在飞书对话确认后，预检在 GPU 阶段的开头执行，与后续 GPU 步骤共用同一次投放、已批准的卡和预计时长。准备阶段可在 CPU 使用 `gpuq validate`。`timeout_seconds` 默认为 60 秒，可设为 1–120 秒，覆盖预检中所有 rank 的启动和检查。仅识别版本 1 的旧版 `gpuq` 会拒绝版本 2 的清单。
 
 预检命令会按已批准的设备顺序为每张卡启动一个前台进程，传入 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`LOCAL_WORLD_SIZE`，以及同一节点的临时目录 `GPUQ_SMOKE_DIR`。使用与正式负载相同的 CUDA Python 环境，将 `LOCAL_RANK` 用作 `CUDA_VISIBLE_DEVICES` 中的逻辑索引。附带的 [PyTorch 样例](../examples/gpu_smoke.py) 验证 CUDA 设备与张量、生成并读回合成微型缓存，多卡时执行一次 NCCL `all_reduce` 并检查结果。接入项目时可在缓存阶段调用正式代码的小样本入口，并把临时数据写入 `GPUQ_SMOKE_DIR`。所有 rank 成功退出且声明的输出齐全后，执行器才进入正式步骤。某个 rank 失败或达到时限时，执行器终止本次预检的进程组，不重新投放或申请卡。用 `gpuq status <任务编号>` 查看 `failureReason` 和 `step_records` 中的日志，定位首个检测到的失败 rank 或超时阶段。
 
@@ -130,26 +110,26 @@ gpuq submit --manifest "$example_dir/short.json" --source Codex
 
 补申请沿用任务卡数和规划时长，保存旧、新申请 UUID 的关联，每个任务最多自动补申请一次，重启也不重置。已有申请排队、申请提交回执不明、普通网络错误或实际计算执行状态未知，均不能触发补申请；有可复用资源时仍优先复用。新卡再次失联时停止自动补申请，避免无限循环。未开启该个人偏好的环境继续核查旧资源。
 
-旧启动通知只消费一次，不能把探测超时的实例重新标成就绪。表单提交超时保留同一 UUID 与 `submission_unknown`，网页显示“提交回执待核查”，不能当作已受理；不生成新 UUID 重试。服务每轮结束同步真实错误与任务阶段，查询飞书失败也会显示在网页。测试 `tests/test_request_diagnostics.py` 覆盖这些路径，所有平台写入均为隔离模拟。
+旧启动通知只消费一次，不能把探测超时的实例重新标成就绪。表单提交超时保留同一 UUID 与 `submission_unknown`，app 显示“提交回执待核查”，不能当作已受理；不生成新 UUID 重试。服务每轮结束同步真实错误与任务阶段，查询飞书失败也会显示在 app。测试 `tests/test_request_diagnostics.py` 覆盖这些路径，所有平台写入均为隔离模拟。
 
 
-- `gpuq`：CPU 调度服务；`gpuq-web`：网页服务，均由 `mf-services` 管理。
-- 私有网页 socket：`/tmp/gpuq-21005/web.sock`，所属目录 0700、socket 0600；不监听公网 TCP。
+- `gpuq`：CPU 调度服务；`gpuq-web`：供 app 使用的任务接口（沿用旧服务名，不提供网页），均由 `mf-services` 管理。
+- 私有接口 socket：`/tmp/gpuq-21005/web.sock`，所属目录 0700、socket 0600；不监听公网 TCP。
 - 持久任务库：`~/.local/state/gpuq/queue.sqlite3`。`tasks` 保存固定任务，`controls` 独立保存启动授权、顺序和领取状态，`queue_audit` 记录控制操作，`chat_start_batches` 和 `chat_start_receipts` 保存对话确认及回执。排序与领取通过 SQLite 事务和队列版本防止竞争。
 - 日志：`~/.local/state/markflow-services/gpuq.log` 和 `gpuq-web.log`。
 - 配置：`~/.config/gpuq/connection.json`，只需本人身份和平台工具路径；没有 Sites 凭据。
-- 迁移前数据库一致性备份与最后一份云端控制记录保存在 `~/.local/state/gpuq/migration-backup-20261023/`，保持私有。迁移只导入一次，不覆盖之后的网页决策。
+- 迁移前数据库一致性备份与最后一份云端控制记录保存在 `~/.local/state/gpuq/migration-backup-20261023/`，保持私有。迁移只导入一次，不覆盖之后的决策。
 
-旧 Sites 入口已停用网页启动/排序；`worker/` 与 D1 代码仅保留为旧发布记录。新网页没有远程字体或外部网页依赖。浏览器的写操作校验本地 Host、同源 Origin 和操作标记；提交、调度领取接口不对网页开放。不要将本地转发改为监听所有网卡。
+旧 Sites 入口和网页端均已移除。写操作校验本地 Host、同源 Origin 和操作标记；提交、调度领取不通过该接口开放。停用 `gpuq-web` 会使 app 无法读取任务，网页下线不需要停用它。
 
 ## 验证
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py' -v
-node --test tests/cloud.test.js
+node --test tests/*.cjs
 ```
 
-`tests/local_python_server.py` 使用隔离的临时数据库和真实本地网页处理器，供 `tests/browser_check.py` 验证桌面拖动、触摸拖动、启动持久化、日志和失败进度；不启动调度器、不申请 GPU。
+测试使用隔离的临时数据库，不启动调度器、不申请 GPU。
 
 ## 用完释放的偏好
 

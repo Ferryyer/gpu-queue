@@ -336,7 +336,7 @@ void main() {
     expect(find.byIcon(Icons.error_outline), findsNothing);
   });
 
-  testWidgets('employee welcome and overview work with large text on narrow screens', (tester) async {
+  testWidgets('employee welcome works with large text on narrow screens', (tester) async {
     for (final dark in [false, true]) {
       var adds = 0, guides = 0;
       await show(tester, QueueWelcome(hasServers: false, onAdd: () => adds++, onGuide: () => guides++), size: const Size(390, 600), scale: 1.5, dark: dark);
@@ -345,15 +345,6 @@ void main() {
       await tester.tap(find.text('员工接入指南'));
       expect(adds, 1);
       expect(guides, 1);
-      expect(tester.takeException(), isNull);
-      String? filter;
-      await show(tester, QueueOverview(tasks: [
-        {'state': 'execution_unknown'}, {'state': 'waiting_gpu'}, {'state': 'completed'},
-      ], filter: 'all', onFilter: (value) => filter = value), size: const Size(390, 600), scale: 1.5, dark: dark);
-      expect(find.text('需要处理 1'), findsOneWidget);
-      expect(find.text('等待资源 1'), findsOneWidget);
-      await tester.tap(find.text('需要处理 1'));
-      expect(filter, 'failed');
       expect(tester.takeException(), isNull);
     }
   });
@@ -386,11 +377,11 @@ void main() {
             ),
             scale: scale,
           );
-          expect(find.text('更新 2026-10-24 12:00:00 UTC'), findsOneWidget);
+          expect(find.text('更新 2026-10-24 20:00 北京时间'), findsOneWidget);
           expect(find.text('失败'), findsOneWidget);
           final row = tester.getRect(find.byType(QueueTaskRow));
           for (final item in [
-            find.text('更新 2026-10-24 12:00:00 UTC'),
+            find.text('更新 2026-10-24 20:00 北京时间'),
             find.text('失败'),
             find.byType(FilledButton),
           ]) {

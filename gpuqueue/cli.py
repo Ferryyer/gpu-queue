@@ -6,7 +6,7 @@ import pwd
 from pathlib import Path
 import sys
 import subprocess
-from .core import DEFAULT_ROOT, Store, HOME, SITE_URL, normalize, read_json
+from .core import DEFAULT_ROOT, Store, HOME, normalize, read_json
 from .control import Control
 from .short_tasks import setup_short_tasks, short_task_manifest
 
@@ -92,8 +92,8 @@ def main(argv=None):
             summary = {key: public[key] for key in ('previous_task_id', 'version_relation', 'successor_task_id',
                                                    'latest_task_id', 'latest_ready_id') if key in public}
             print(json.dumps({'ok': True, 'task_id': task['id'], 'digest': task['digest'], 'created': created,
-                              'state': public['state'], 'url': SITE_URL+'/?task='+task['id'], **summary,
-                              'note': '任务已提交，等待本人启动授权。' if public['state'] == 'ready' else '请查看任务状态。'},
+                              'state': public['state'], **summary,
+                              'note': '任务已提交，等待本人在 Inspire Queue app 点击开始。' if public['state'] == 'ready' else '请查看任务状态。'},
                              ensure_ascii=False))
     elif args.action == 'status':
         from .status import task_status
@@ -111,7 +111,7 @@ def main(argv=None):
         serve_web()
     elif args.action == 'doctor':
         store = Store()
-        print(json.dumps({'site_url': SITE_URL, 'backend': 'local', 'access': 'SSH', 'connection_configured': (HOME/'.config/gpuq/connection.json').is_file(), 'service': read_json(store.root/'service-status.json'), 'task_count': len(store.tasks()), 'gpu_requests_performed': False}, ensure_ascii=False))
+        print(json.dumps({'client': 'Inspire Queue app', 'backend': 'local', 'access': 'SSH', 'connection_configured': (HOME/'.config/gpuq/connection.json').is_file(), 'service': read_json(store.root/'service-status.json'), 'task_count': len(store.tasks()), 'gpu_requests_performed': False}, ensure_ascii=False))
     else:
         config_path = Path(getattr(args, 'config', CONFIG_PATH))
         config = member_config(config_path)

@@ -4,7 +4,6 @@ var widget, panel, target, labels = {}, buttons = {}, timer, nextUpdateCheck = 0
 var app = $.NSApplication.sharedApplication;
 var home = ObjC.unwrap($.NSHomeDirectory());
 var stateDir = home + '/Library/Application Support/GPU Queue';
-var interactionMode = 'edit';
 var resources = ObjC.unwrap($.NSBundle.mainBundle.resourcePath);
 function chooseConfig() {
     var picker = $.NSOpenPanel.openPanel;
@@ -56,16 +55,10 @@ function render(view) {
     labels.stats.stringValue = s ? '运行 ' + s.running + '    排队 ' + s.queued + '    待启动 ' + s.ready : '运行 —    排队 —    待启动 —';
     labels.current.stringValue = s ? s.current : '连接后显示任务进度';
     labels.current.toolTip = s ? s.current : '';
-    labels.attention.stringValue = s && s.attention ? s.attention + ' 个任务需要处理' : '只管理网页连接，任务由服务器执行';
-    buttons.open.enabled = online;
+    labels.attention.stringValue = s && s.attention ? s.attention + ' 个任务需要处理' : '只显示状态，任务由服务器执行';
     buttons.connect.title = view.owned ? '断开连接' : online ? '已有连接' : view.phase === 'auth' ? '完成登录' : '连接';
     buttons.connect.enabled = view.owned || (!online && !busy);
     buttons.connect.toolTip = online && !view.owned ? '连接由原启动器维护，关闭原连接窗口可断开' : '';
-}
-function renderInteractionMode() {
-    buttons.mode.title = interactionMode === 'auto' ? 'Auto mode   ⇧⇥' : 'Edit mode   ⇧⇥';
-    labels.modeHint.stringValue = interactionMode === 'auto' ? '打开网页监看已授权队列，不启动新任务' : '打开网页后可启动任务、调整队列';
-    buttons.open.title = interactionMode === 'auto' ? '打开 Auto 监看' : '打开 Edit 任务台';
 }
 function safeTick() {
     try { pump(); widget.tick(); checkUpdates(); }
@@ -102,12 +95,12 @@ ObjC.registerSubclass({name:'GPUQDesktopActions', superclass:'NSObject', protoco
     'applicationExiting:': {types:['void',['id']], implementation:function () { cleanupWidget(); }},
     'tick:': {types:['void',['id']], implementation:function () { safeTick(); }},
     'openQueue:': {types:['void',['id']], implementation:function () {
-        $.NSWorkspace.sharedWorkspace.openURL($.NSURL.URLWithString(GPUQWidget.queueURL(widget.port, interactionMode)));
-    }},
-    'toggleMode:': {types:['void',['id']], implementation:function () {
-        interactionMode = interactionMode === 'edit' ? 'auto' : 'edit';
-        writeFile(stateDir + '/interaction-mode', interactionMode);
-        renderInteractionMode();
+        process('/usr/bin/open', ['-b', 'com.lollipopkit.toolbox'], function (code) {
+            if (!code) return;
+            var alert = $.NSAlert.alloc.init;
+            alert.messageText = '未找到 Inspire Queue app';
+            alert.informativeText = '请从 github.com/Ferryyer/gpu-queue/releases/latest 安装后重试。'; alert.runModal;
+        });
     }},
     'toggleConnection:': {types:['void',['id']], implementation:function () {
         if (widget.handle) widget.disconnect(); else widget.connect();
@@ -134,7 +127,7 @@ function run() {
     app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
     target = $.GPUQDesktopActions.alloc.init;
     $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target, 'applicationExiting:', $.NSApplicationWillTerminateNotification, null);
-    panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0,0,344,340),
+    panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0,0,344,282),
         $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskClosable | $.NSWindowStyleMaskNonactivatingPanel,
         $.NSBackingStoreBuffered, false);
     panel.appearance = $.NSAppearance.appearanceNamed($.NSAppearanceNameAqua);
@@ -149,29 +142,23 @@ function run() {
     panel.setFrameAutosaveName('GPUQueueDesktopPanel');
     if (!panel.setFrameUsingName('GPUQueueDesktopPanel')) {
         var screen = $.NSScreen.mainScreen.visibleFrame;
-        panel.setFrameOrigin($.NSMakePoint(screen.origin.x + screen.size.width - 368, screen.origin.y + screen.size.height - 380));
+        panel.setFrameOrigin($.NSMakePoint(screen.origin.x + screen.size.width - 368, screen.origin.y + screen.size.height - 322));
     }
-    panel.setContentSize($.NSMakeSize(344,340));
-    interactionMode = GPUQWidget.interactionMode(readFile(stateDir + '/interaction-mode'));
-    label('Inspire Queue',20,292,220,30,23,true);
-    labels.status = label('○ 未连接',22,267,294,20,13,false);
-    labels.note = label('正在检查已有连接…',22,246,298,20,12,false);
+    panel.setContentSize($.NSMakeSize(344,282));
+    label('Inspire Queue',20,234,220,30,23,true);
+    labels.status = label('○ 未连接',22,209,294,20,13,false);
+    labels.note = label('正在检查已有连接…',22,188,298,20,12,false);
     labels.note.textColor = $.NSColor.colorWithSRGBRedGreenBlueAlpha(.45,.43,.40,1);
-    labels.stats = label('运行 —    排队 —    待启动 —',20,206,304,27,17,true);
-    labels.current = label('连接后显示任务进度',22,180,298,21,12,false);
-    buttons.mode = button('Edit mode   ⇧⇥','toggleMode:',16,140,180,30);
-    buttons.mode.keyEquivalent = '\t';
-    buttons.mode.keyEquivalentModifierMask = $.NSEventModifierFlagShift;
-    buttons.mode.toolTip = 'Shift+Tab 切换下次打开网页的模式；不修改已打开的网页';
-    labels.modeHint = label('',22,112,300,22,12,false);
-    buttons.open = button('打开任务台', 'openQueue:',16,69,188,34);
+    labels.stats = label('运行 —    排队 —    待启动 —',20,148,304,27,17,true);
+    labels.current = label('连接后显示任务进度',22,122,298,21,12,false);
+    buttons.open = button('打开 Inspire Queue', 'openQueue:',16,69,188,34);
     buttons.connect = button('连接','toggleConnection:',207,69,120,34);
     button('SSH 配置','selectConfig:',16,31,100,28);
     buttons.update = button('检查更新','showUpdates:',114,31,144,28);
     buttons.update.toolTip = '当前版本 ' + GPUQ_RELEASE_VERSION;
     var pin = button('置顶','pinPanel:',259,33,70,25);
     pin.setButtonType($.NSButtonTypeSwitch);
-    labels.attention = label('只管理网页连接，任务由服务器执行',22,8,300,20,12,false);
+    labels.attention = label('只显示状态，任务由服务器执行',22,8,300,20,12,false);
     labels.attention.textColor = $.NSColor.colorWithSRGBRedGreenBlueAlpha(.45,.43,.40,1);
     widget = new GPUQWidget.Controller({
         now:function () { return Date.now(); },
@@ -193,7 +180,6 @@ function run() {
             $.NSWorkspace.sharedWorkspace.openFileWithApplication(resources + '/Open-GPU-Queue.command', 'Terminal');
         }
     });
-    renderInteractionMode();
     panel.orderFrontRegardless;
     timer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(1, target, 'tick:', null, true);
     widget.connect();

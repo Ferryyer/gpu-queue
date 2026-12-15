@@ -41,6 +41,34 @@ class QueueTaskActionCardData {
   final List<({String label, double? fraction})> progress;
 }
 
+enum QueueStepState {
+  done('已完成'),
+  current('正在执行'),
+  stopping('等待停止确认'),
+  stopped('已停止'),
+  failed('执行失败'),
+  interrupted('已中断'),
+  unknown('状态待核查'),
+  skipped('未执行'),
+  pending('等待执行');
+
+  const QueueStepState(this.label);
+  final String label;
+}
+
+/// List sections, in display order. The queue comes first because its rows are
+/// the reorderable prefix of the list.
+enum QueueTaskGroup {
+  queue('执行队列', '已授权，按顺序执行'),
+  running('执行中', '每步成功后自动衔接'),
+  ready('待你开始', '准备完成，由你决定'),
+  attention('需要处理', '产物保留，不自动重跑'),
+  ended('已结束', '快照与产物保留');
+
+  const QueueTaskGroup(this.label, this.caption);
+  final String label, caption;
+}
+
 typedef QueueTimelineEntry = ({String label, DateTime? at, String? detail});
 
 /// Human-readable queue data. Missing values stay missing, and historical GPU
@@ -328,11 +356,8 @@ abstract final class QueuePresentation {
     return '$label ${_taskTimestamp(at)}';
   }
 
-  static String _taskTimestamp(DateTime at) {
-    String two(int value) => value.toString().padLeft(2, '0');
-    return '${at.year}-${two(at.month)}-${two(at.day)} '
-        '${two(at.hour)}:${two(at.minute)}:${two(at.second)} UTC';
-  }
+  static String _taskTimestamp(DateTime at) =>
+      '${at.toUtc().add(const Duration(hours: 8)).year}-${detailTime(at)} 北京时间';
 
   static String detailTime(DateTime at) {
     final beijing = at.toUtc().add(const Duration(hours: 8));
@@ -481,31 +506,119 @@ abstract final class QueuePresentation {
       '下一步：${nextAction(task)}\n'
       '请先只读核查；不要直接申请 GPU、重跑任务或改写启动授权。修复后提交新版本，等待我点击开始。';
 
-  static String stepStatus(Object? state) =>
-      const {
-        'ready': '准备完成',
-        'pending': '等待执行',
-        'queued': '等待执行',
-        'starting': '启动中',
-        'running': '正在执行',
-        'completed': '已完成',
-        'done': '已完成',
-        'failed': '执行失败',
-        'stopping': '正在停止',
-        'stopped': '已停止',
-        'cancelled': '已取消',
-        'skipped': '未执行',
-        'interrupted': '执行中断',
-        'blocked': '需要核查',
-        'execution_unknown': '执行状态待核查',
-      }[state] ??
-      (state == null ? '等待执行' : '状态待核查');
-
   static String taskSummary(Map<String, dynamic> task) =>
       'Inspire Queue 任务 ${task['id']}（版本 ${version(task)}）\n'
       '状态：${taskLabel(task)}\n'
       '资源：${compactRequirements(task)}\n'
       '${taskUpdated(task)}';
+
+  /// What can be proven about one step. A missing receipt never becomes
+  /// success, failure or a confirmed exit.
+  static QueueStepState stepState(Map<String, dynamic> task, int index) {
+    final records = task['step_records'];
+    final record = records is List && index < records.length
+        ? records[index]
+        : null;
+    final recorded = record is Map ? record['state'] : null;
+    final state = task['state'], stage = task['stage'];
+    if (recorded == 'completed' || state == 'completed') {
+      return QueueStepState.done;
+    }
+    if (retiredDraftStates.contains(state)) return QueueStepState.skipped;
+    if (state == 'cancelled' || state == 'stopped') {
+      return index == stage && record is Map
+          ? QueueStepState.stopped
+          : QueueStepState.skipped;
+    }
+    switch (recorded) {
+      case 'stopped':
+        return QueueStepState.stopped;
+      case 'failed':
+        return QueueStepState.failed;
+      case 'interrupted':
+        return QueueStepState.interrupted;
+    }
+    if (state == 'stopping' && index == stage) return QueueStepState.stopping;
+    if (const {'blocked', 'execution_unknown', 'stopping'}.contains(state)) {
+      return QueueStepState.unknown;
+    }
+    if (state == 'failed' || state == 'interrupted') {
+      if (stage is! int) return QueueStepState.unknown;
+      if (index == stage) {
+        return state == 'failed'
+            ? QueueStepState.failed
+            : QueueStepState.interrupted;
+      }
+      return index > stage ? QueueStepState.skipped : QueueStepState.unknown;
+    }
+    if (state == 'running' && index == stage) return QueueStepState.current;
+    return QueueStepState.pending;
+  }
+
+  static QueueTaskGroup group(Map<String, dynamic> task) {
+    final state = task['state'];
+    if (reviewClosed(task)) return QueueTaskGroup.ended;
+    if (needsAttention(task)) return QueueTaskGroup.attention;
+    if (waitingStates.contains(state)) return QueueTaskGroup.queue;
+    if (runningStates.contains(state)) return QueueTaskGroup.running;
+    if (state == 'ready') return QueueTaskGroup.ready;
+    return QueueTaskGroup.ended;
+  }
+
+  /// The service reports these in the heartbeat; neither is a task failure.
+  static ({String title, String detail, bool auth})? serviceNotice(
+    Object? heartbeat,
+  ) {
+    if (heartbeat is! Map) return null;
+    final auth = heartbeat['feishu_auth'];
+    if (auth is Map && auth['state'] == 'blocked') {
+      return (
+        title: '等待飞书本人授权，尚未投放计算',
+        detail: [
+          ?_text(auth['message']),
+          '最近核查 ${_evidenceTime(auth['checked_at'])}',
+          '最近核验成功 ${_evidenceTime(auth['last_success_at'])}',
+        ].join(' · '),
+        auth: true,
+      );
+    }
+    final error = _text(heartbeat['error']);
+    return error == null
+        ? null
+        : (title: '调度服务报告异常', detail: error, auth: false);
+  }
+
+  /// Where a waiting task stands between approval, allocation and dispatch.
+  static String? queueReceipt(Map<String, dynamic> task, Object? heartbeat) {
+    if (reviewClosed(task) || !waitingStates.contains(task['state'])) {
+      return null;
+    }
+    final request = _text(task['request_uuid']);
+    final resources = heartbeat is Map ? heartbeat['resources'] : null;
+    final recorded = [
+      if (resources is List)
+        for (final resource in resources.whereType<Map>())
+          if (resource['id'] == request) resource['recorded_phase'],
+    ].firstOrNull;
+    final allocation = request == null
+        ? '尚未申请资源'
+        : switch (recorded) {
+            'submitted' => '资源申请已提交',
+            'submitting' || 'submission_unknown' => '资源申请回执待核查',
+            _ => '已有资源申请记录',
+          };
+    final dispatch = _text(task['job_uuid']) != null
+        ? '已投放计算'
+        : task['claimed_at'] != null
+        ? '投放回执待核查'
+        : '尚未投放计算';
+    return [
+      allocation,
+      dispatch,
+      if (heartbeat is Map && heartbeat['checked_at'] != null)
+        '最近队列核查 ${_evidenceTime(heartbeat['checked_at'])}',
+    ].join(' · ');
+  }
 
   static QueueTaskActionCardData taskActionCard(
     Map<String, dynamic> task, {
@@ -732,23 +845,6 @@ abstract final class QueuePresentation {
         '${two(at.hour)}:${two(at.minute)}:${two(at.second)} ${at.timeZoneName}';
   }
 
-  static Map<String, dynamic>? latestSample(
-    List<Map<String, dynamic>> resources,
-    DateTime now,
-  ) {
-    Map<String, dynamic>? latest;
-    DateTime? last;
-    for (final resource in resources) {
-      final at = sampleTime(resource);
-      if (at == null || at.isAfter(now.add(const Duration(seconds: 5)))) continue;
-      if (last == null || at.isAfter(last)) {
-        latest = resource;
-        last = at;
-      }
-    }
-    return latest;
-  }
-
   static String resourceOwnership(Map<String, dynamic> resource) =>
       const {'queue': '任务台申请', 'member': '成员已有申请'}[resource['ownership']] ??
       '归属待核查';
@@ -803,6 +899,26 @@ class QueueGpuReading {
   final bool fresh;
   num? _metric(String key) =>
       fresh ? QueuePresentation._number(_gpu[key]) : null;
+
+  Object? get index => _gpu['index'];
+  Object? get name => _gpu['name'];
+  double? get utilizationPercent {
+    final value = _metric('utilization');
+    return value == null || value > 100 ? null : value.toDouble();
+  }
+
+  double? get usedMb => _metric('used_mb')?.toDouble();
+  double? get totalMb => _metric('total_mb')?.toDouble();
+  num? get temperatureC => _metric('temperature_c');
+
+  /// Null unless both values are usable together.
+  double? get memoryFraction {
+    final used = usedMb, total = totalMb;
+    return used == null || total == null || total <= 0 || used > total
+        ? null
+        : used / total;
+  }
+
   String get title {
     final index = QueuePresentation._number(_gpu['index']);
     final name = _gpu['name'];
@@ -811,21 +927,18 @@ class QueueGpuReading {
   }
 
   String get utilization {
-    final value = _metric('utilization');
-    return value == null || value > 100
-        ? '—'
-        : '${QueuePresentation._decimal(value)}%';
+    final value = utilizationPercent;
+    return value == null ? '—' : '${QueuePresentation._decimal(value)}%';
   }
 
   String get memory {
-    final used = _metric('used_mb'), total = _metric('total_mb');
     String gib(num? value) =>
         value == null ? '—' : (value / 1024).toStringAsFixed(1);
-    return '${gib(used)} / ${gib(total)} GiB';
+    return '${gib(usedMb)} / ${gib(totalMb)} GiB';
   }
 
   String get temperature {
-    final value = _metric('temperature_c');
+    final value = temperatureC;
     return value == null ? '—' : '${QueuePresentation._decimal(value)} °C';
   }
 }

@@ -51,9 +51,10 @@ void main() {
       await show(tester, resource());
       expect(find.text('GPU 0 · H100'), findsOneWidget);
       expect(find.text('GPU 1 · H100'), findsOneWidget);
-      expect(find.text('利用率 65%'), findsOneWidget);
-      expect(find.text('利用率 0%'), findsOneWidget);
-      expect(find.text('显存已用 / 总量 40.0 / 80.0 GiB'), findsOneWidget);
+      expect(find.text('65%'), findsOneWidget);
+      expect(find.text('0%'), findsOneWidget);
+      expect(find.text('显存已用 / 总量'), findsNWidgets(2));
+      expect(find.text('40.0 / 80.0 GiB'), findsOneWidget);
       expect(find.text('温度 —'), findsOneWidget);
       expect(find.textContaining('temperature_c'), findsNothing);
       expect(tester.takeException(), isNull);
@@ -95,13 +96,15 @@ void main() {
       for (final connected in [true, false]) {
         await show(
           tester,
-          resource(age: connected ? 120 : 10),
+          resource(age: connected ? 200 : 10),
           connected: connected,
         );
         expect(find.textContaining('上次采样 · 非实时'), findsOneWidget);
-        expect(find.text('利用率 —'), findsNWidgets(2));
-        expect(find.text('利用率 65%'), findsNothing);
+        expect(find.text('温度 —'), findsNWidgets(2));
+        expect(find.text('65%'), findsNothing);
         expect(find.text('温度 61 °C'), findsNothing);
+        // An empty bar would read as idle.
+        expect(find.byType(LinearProgressIndicator), findsNothing);
         expect(tester.takeException(), isNull);
       }
     },

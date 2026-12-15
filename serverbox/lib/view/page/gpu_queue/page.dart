@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:fl_lib/fl_lib.dart' show Pfs;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:server_box/core/gpu_queue/controller.dart';
+import 'package:server_box/core/gpu_queue/monitor.dart';
 import 'package:server_box/core/gpu_queue/presentation.dart';
 import 'package:server_box/core/gpu_queue/protocol.dart';
 import 'package:server_box/core/route.dart';
@@ -13,6 +16,7 @@ import 'package:server_box/data/provider/server/all.dart';
 import 'package:server_box/data/provider/server/single.dart';
 import 'package:server_box/data/res/store.dart';
 import 'package:server_box/data/ssh/terminal_source.dart';
+import 'package:server_box/view/page/gpu_queue/monitor.dart';
 import 'package:server_box/view/page/gpu_queue/resource.dart';
 import 'package:server_box/view/page/gpu_queue/swipe_delete.dart';
 import 'package:server_box/view/page/gpu_queue/version_dialog.dart';
@@ -25,8 +29,7 @@ import 'package:server_box/view/page/storage/sftp.dart';
 /// Native task workspace. Terminal and files are pushed on this tab's own
 /// navigator, so Back returns to the same task, filters, focus and scroll.
 class GpuQueuePage extends ConsumerStatefulWidget {
-  const GpuQueuePage({super.key, this.overview = false, this.serverFilter});
-  final bool overview;
+  const GpuQueuePage({super.key, this.serverFilter});
   final String? serverFilter;
   @override
   ConsumerState<GpuQueuePage> createState() => _GpuQueuePageState();
@@ -39,15 +42,12 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
   String? _selected;
   String _query = '', _filter = 'all', _sort = 'queue';
   int _detailTab = 0;
+
+  /// The step whose log is open. Null follows the step being executed.
+  int? _logStep;
   bool _deleting = false;
   final _search = TextEditingController();
   final _listScroll = ScrollController();
-  @override
-  void initState() {
-    super.initState();
-    if (widget.overview) _sort = 'attention';
-  }
-
   void _guide() => showDialog<void>(
     context: context,
     builder: (context) => AlertDialog(
@@ -63,6 +63,62 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
       actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('知道了'))],
     ),
   );
+
+  void _agentGuide() => showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('让 Agent 准备任务'),
+      content: const SizedBox(
+        width: 480,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Codex 和 Claude 在 CPU 上准备代码、数据与环境，检查通过后提交到这里。提交不会启动计算，也不会申请 GPU。'),
+              SizedBox(height: 16),
+              SelectableText(_submitCommands, style: queueMonospace),
+              SizedBox(height: 16),
+              Text('任务会出现在「待你开始」。你核对资源和版本并点击开始后，服务器才会复用或申请 GPU。'),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () =>
+              Clipboard.setData(const ClipboardData(text: _submitCommands)),
+          child: const Text('复制命令'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('关闭'),
+        ),
+      ],
+    ),
+  );
+  static const _submitCommands =
+      'gpuq validate --manifest <任务文件绝对路径>\n'
+      'gpuq submit --manifest <任务文件绝对路径> --source Codex';
+
+  void _openMonitor(QueueSession queue) => Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => QueueMonitorPage(queue: queue, onExport: _exportMonitor),
+    ),
+  );
+
+  Future<void> _exportMonitor(Map<String, dynamic> data) async {
+    try {
+      // Desktop reveals the file instead of sending it, so it has to outlive
+      // this call; the system clears its temporary directory.
+      final folder = await Directory.systemTemp.createTemp('inspire-queue-');
+      final file = File('${folder.path}/gpu-queue-monitor.json');
+      await file.writeAsString(const JsonEncoder.withIndent('  ').convert(data));
+      await Pfs.sharePaths(paths: [file.path], title: 'GPU 监控');
+    } catch (error) {
+      _message('导出失败：$error');
+    }
+  }
 
   Future<void> _diagnostics(String service, QueueSession queue) async {
     unawaited(queue.diagnose());
@@ -93,7 +149,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
               Text(!sshReady ? '先连接个人 CPU 服务器；检查网络、SSH 配置和主机指纹。'
                 : queue.health == null ? 'SSH 可用时，任务服务可能尚未安装或未启动。按员工指南检查个人服务，切勿重复提交任务。'
                 : !queue.connected ? '任务服务健康检查已响应，任务列表尚未同步。请重新检查。'
-                : !heartbeatFresh ? '任务网页能响应，但调度器没有新鲜心跳。请在本人 CPU 终端检查 mf-services status。'
+                : !heartbeatFresh ? '任务服务能响应，但调度器没有新鲜心跳。请在本人 CPU 终端检查 mf-services status。'
                 : !schedulerReady ? '调度器仍在线，但最近处理发生错误。请检查本人飞书授权、平台回执与个人服务日志；不要重复提交任务。'
                 : '连接链路正常。等待 GPU 时以平台回执为准，不会自动重复启动任务。'),
               if (queue.diagnosticError != null || (!queue.connected && queue.error != null)) ...[
@@ -267,6 +323,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     setState(() {
       _selected = id;
       _detailTab = 0;
+      _logStep = null;
       if (!QueuePresentation.matches(created, _filter)) _filter = 'all';
     });
     if (mobile) {
@@ -453,6 +510,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         setState(() {
           _selected = null;
           _detailTab = 0;
+          _logStep = null;
         });
         Stores.setting.gpuQueueServer.put(id);
       },
@@ -472,7 +530,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         }
         return Scaffold(
           appBar: AppBar(
-            title: Text(widget.overview ? '总览' : 'GPU 任务'),
+            title: const Text('GPU 任务'),
             actions: [
               _serverSelector(service, servers),
               const SizedBox(width: 24),
@@ -503,14 +561,13 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         final fresh = queue.resources.any(
           (r) => QueueTarget.fresh(r, DateTime.now(), connected: connected),
         );
-        final latestSample = QueuePresentation.latestSample(queue.resources, DateTime.now());
         final tasks = queue.tasks.where((task) {
           if (widget.serverFilter != null &&
               _target(service, task, servers)?.id != widget.serverFilter) {
             return false;
           }
           if (!QueuePresentation.matches(task, _filter)) return false;
-          return '${task['name']} ${task['id']} ${task['project']}'
+          return '${task['name']} ${task['id']} ${task['project']} ${task['agent']}'
               .toLowerCase()
               .contains(_query.toLowerCase());
         }).toList();
@@ -529,11 +586,26 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
               : t['state'] == 'ready' ? 1 : QueuePresentation.runningStates.contains(t['state']) ? 2
               : QueuePresentation.waitingStates.contains(t['state']) ? 3 : 4;
           tasks.sort((a, b) {
-            final group = _sort == 'attention' ? priority(a).compareTo(priority(b)) : 0;
+            final group = switch (_sort) {
+              'attention' => priority(a).compareTo(priority(b)),
+              'queue' => QueuePresentation.group(a).index
+                  .compareTo(QueuePresentation.group(b).index),
+              _ => 0,
+            };
             return group != 0 ? group : timestamp(b).compareTo(timestamp(a));
           });
         }
         tasks.insertAll(0, pending);
+        final groups = queueOrder
+            ? [for (final task in tasks) QueuePresentation.group(task)]
+            : const <QueueTaskGroup>[];
+        int groupCount(QueueTaskGroup group) =>
+            groups.where((other) => other == group).length;
+        final usage = QueueGpuUsage.of(
+          queue.resources,
+          DateTime.now(),
+          connected: connected,
+        );
         final reorderRevision = queue.revision;
         final reorderIdentity = queue.identity();
         final task = queue.tasks.where((t) => t['id'] == _selected).firstOrNull;
@@ -545,9 +617,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         return Scaffold(
           appBar: AppBar(
             title: Text(
-              widget.overview
-                  ? '总览'
-                  : widget.serverFilter != null
+              widget.serverFilter != null
                   ? '关联 GPU 任务'
                   : 'GPU 任务',
             ),
@@ -608,10 +678,12 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                   onSelected: (value) {
                     if (value == 'diagnose') _diagnostics(service, queue);
                     if (value == 'guide') _guide();
+                    if (value == 'agent') _agentGuide();
                   },
                   itemBuilder: (_) => const [
                     PopupMenuItem(value: 'diagnose', child: Text('连接诊断')),
                     PopupMenuItem(value: 'guide', child: Text('员工接入指南')),
+                    PopupMenuItem(value: 'agent', child: Text('让 Agent 准备任务')),
                   ],
                 )
               else ...[
@@ -620,10 +692,17 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                   onPressed: () => _diagnostics(service, queue),
                   icon: const Icon(Icons.health_and_safety_outlined),
                 ),
-                IconButton(
-                  tooltip: '员工接入指南',
-                  onPressed: _guide,
+                PopupMenuButton<VoidCallback>(
+                  tooltip: '帮助',
                   icon: const Icon(Icons.help_outline),
+                  onSelected: (open) => open(),
+                  itemBuilder: (_) => [
+                    PopupMenuItem(value: _guide, child: const Text('员工接入指南')),
+                    PopupMenuItem(
+                      value: _agentGuide,
+                      child: const Text('让 Agent 准备任务'),
+                    ),
+                  ],
                 ),
               ],
               const SizedBox(width: 12),
@@ -680,6 +759,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                     ],
                   ),
                 ),
+              if (connected) QueueServiceNotice(heartbeat: queue.heartbeat),
               SizedBox(
                 height: 2,
                 child: queue.loading && !connected
@@ -696,6 +776,17 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
+                          if (widget.serverFilter == null) ...[
+                            QueueSummaryBar(
+                              tasks: queue.tasks,
+                              filter: _filter,
+                              onFilter: (value) =>
+                                  setState(() => _filter = value),
+                              usage: usage,
+                              onMonitor: () => _openMonitor(queue),
+                            ),
+                            const SizedBox(height: 16),
+                          ],
                           Row(
                             children: [
                               Expanded(
@@ -703,7 +794,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                   controller: _search,
                                   style: const TextStyle(fontSize: 13),
                                   decoration: InputDecoration(
-                                    hintText: '搜索任务或项目',
+                                    hintText: '搜索任务、项目或 Agent',
                                     prefixIcon: const Icon(
                                       Icons.search,
                                       size: 18,
@@ -733,9 +824,9 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                 items: [
                                   for (final e in const {
                                     'all': '所有状态',
-                                    'ready': '待开始',
-                                    'waiting': '等待资源',
-                                    'running': '运行中',
+                                    'ready': '待你开始',
+                                    'waiting': '执行队列',
+                                    'running': '执行中',
                                     'failed': '需要处理',
                                     'history': '已结束',
                                   }.entries)
@@ -783,41 +874,6 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                               ),
                             ],
                           ),
-                          if (widget.overview) ...[
-                            const SizedBox(height: 12),
-                            QueueOverview(tasks: queue.tasks, filter: _filter, onFilter: (value) => setState(() => _filter = value)),
-                          ],
-                          const SizedBox(height: 20),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  widget.overview ? '优先处理' : '全部任务',
-                                  style: Theme.of(
-                                    context,
-                                  ).textTheme.titleMedium,
-                                ),
-                              ),
-                              if (!widget.overview &&
-                                  widget.serverFilter == null &&
-                                  cleanupCount > 0)
-                                Tooltip(
-                                  message: !deleteSupported
-                                      ? '请先更新个人任务服务以启用清理'
-                                      : '清理 $cleanupCount 条已结束历史',
-                                  child: TextButton(
-                                    onPressed: canDelete
-                                        ? () => _cleanup(queue)
-                                        : null,
-                                    child: const Text('清理已结束历史'),
-                                  ),
-                                ),
-                            ],
-                          ),
-                          Text(
-                            '${queue.tasks.where((t) => t['state'] == 'ready').length} 个待开始 · ${queue.tasks.where(QueuePresentation.needsAttention).length} 个需处理',
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
                           const SizedBox(height: 16),
                           Expanded(
                             child: tasks.isEmpty
@@ -849,34 +905,13 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                 : QueuePanel(
                                     child: Column(
                                       children: [
-                                        Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 20,
-                                            vertical: 9,
+                                        if (groups.isNotEmpty) ...[
+                                          QueueSectionHeader(
+                                            group: groups.first,
+                                            count: groupCount(groups.first),
                                           ),
-                                          child: Row(
-                                            children: [
-                                              Expanded(
-                                                child: Text(
-                                                  '任务名称 / 项目',
-                                                  style: Theme.of(
-                                                    context,
-                                                  ).textTheme.bodySmall,
-                                                ),
-                                              ),
-                                              Text(
-                                                '状态',
-                                                style: Theme.of(
-                                                  context,
-                                                ).textTheme.bodySmall,
-                                              ),
-                                              if (!showDetail &&
-                                                  bounds.maxWidth > 650)
-                                                const SizedBox(width: 130),
-                                            ],
-                                          ),
-                                        ),
-                                        const Divider(),
+                                          const Divider(),
+                                        ],
                                         Expanded(
                                           child: QueueTaskList(
                                             key: PageStorageKey(
@@ -905,7 +940,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                               final ended = (_ended.contains(current['state']) &&
                                                   current['control_action']?['action'] != 'stop') ||
                                                   (current['state'] == 'ready' && current['approved_at'] == null && current['claimed_at'] == null);
-                                              return QueueSwipeDelete(
+                                              final row = QueueSwipeDelete(
                                                 key: ValueKey(current['id']),
                                                 onDelete: canDelete && ended ? () => _deleteRecord(queue, current) : null,
                                                 disabledReason: !deleteSupported ? '请先更新个人任务服务以启用删除'
@@ -976,6 +1011,28 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                                 ),
                                                 ),
                                               );
+                                              // The first section is named above the list.
+                                              if (index == 0 ||
+                                                  groups.isEmpty ||
+                                                  groups[index] ==
+                                                      groups[index - 1]) {
+                                                return row;
+                                              }
+                                              return Column(
+                                                key: row.key,
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.stretch,
+                                                children: [
+                                                  QueueSectionHeader(
+                                                    group: groups[index],
+                                                    count: groupCount(
+                                                      groups[index],
+                                                    ),
+                                                  ),
+                                                  const Divider(),
+                                                  row,
+                                                ],
+                                              );
                                             },
                                           ),
                                         ),
@@ -984,40 +1041,28 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                   ),
                           ),
                           const SizedBox(height: 12),
-                          Text(
-                            '共 ${tasks.length} 个任务 · 任务 ID 与工作目录在详情中查看',
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                          const SizedBox(height: 20),
-                          QueuePanel(
-                            child: ExpansionTile(
-                              title: const Text(
-                                'GPU',
-                                style: TextStyle(fontSize: 14),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '共 ${tasks.length} 个任务',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
                               ),
-                              subtitle: Text(
-                                fresh
-                                    ? '实时采样'
-                                    : '暂无实时数据 · 上次采样：${latestSample == null ? '未提供' : QueuePresentation.sampleAbsolute(latestSample)}',
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
-                              children: [
-                                SizedBox(
-                                  height: 180,
-                                  child: ListView(
-                                    children: [
-                                      for (final resource in queue.resources)
-                                        QueueResourceView(
-                                          resource: resource,
-                                          connected: connected,
-                                        ),
-                                      if (queue.resources.isEmpty)
-                                        const ListTile(title: Text('暂无数据')),
-                                    ],
+                              if (widget.serverFilter == null &&
+                                  cleanupCount > 0)
+                                Tooltip(
+                                  message: !deleteSupported
+                                      ? '请先更新个人任务服务以启用清理'
+                                      : '清理 $cleanupCount 条已结束历史',
+                                  child: TextButton(
+                                    onPressed: canDelete
+                                        ? () => _cleanup(queue)
+                                        : null,
+                                    child: const Text('清理已结束历史'),
                                   ),
                                 ),
-                              ],
-                            ),
+                            ],
                           ),
                         ],
                       ),
@@ -1052,7 +1097,10 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     bool wide,
   ) {
     setState(() {
-      if (_selected != task['id']) _detailTab = 0;
+      if (_selected != task['id']) {
+        _detailTab = 0;
+        _logStep = null;
+      }
       _selected = task['id'];
     });
     if (!wide) {
@@ -1115,6 +1163,10 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
     final steps = (task['step_records'] as List? ?? [])
         .cast<Map<String, dynamic>>();
     final names = task['steps'] as List? ?? [];
+    final stage = task['stage'];
+    final logStep = names.isEmpty
+        ? 0
+        : (_logStep ?? (stage is int ? stage : 0)).clamp(0, names.length - 1);
     Widget page(String name, List<Widget> children) => ListView(
       key: PageStorageKey('${task['id']}:$name'),
       padding: const EdgeInsets.all(24),
@@ -1132,6 +1184,11 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         task: task,
         card: card,
         tasks: queue.tasks,
+        heartbeat: queue.heartbeat,
+        onStep: (step) {
+          _logStep = step;
+          selectTab(1, updateDetail);
+        },
         onOpenTask: (linked) =>
             _openTask(linked, service, queue, servers, !mobile),
         actions: {
@@ -1267,22 +1324,40 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                 style: Theme.of(context).textTheme.bodySmall,
               ),
               const SizedBox(height: 16),
-              for (var index = 0; index < names.length; index++) ...[
+              if (names.length > 1) ...[
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (var index = 0; index < names.length; index++)
+                      ChoiceChip(
+                        selected: index == logStep,
+                        label: Text('${index + 1} · ${names[index]}'),
+                        onSelected: (_) => setState(() {
+                          _logStep = index;
+                          updateDetail(() {});
+                        }),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+              ],
+              if (names.isNotEmpty) ...[
                 QueueLogView(
-                  key: ValueKey('${task['id']}:$index'),
+                  key: ValueKey('${task['id']}:$logStep'),
                   label:
-                      '步骤 ${index + 1} · ${names[index]} · ${QueuePresentation.stepStatus(index < steps.length ? steps[index]['state'] : null)}',
-                  text: index < steps.length
-                      ? '${steps[index]['log'] ?? '暂无日志'}'
+                      '步骤 ${logStep + 1} · ${names[logStep]} · ${QueuePresentation.stepState(task, logStep).label}',
+                  text: logStep < steps.length
+                      ? '${steps[logStep]['log'] ?? '暂无日志'}'
                       : '暂无日志',
                 ),
                 const SizedBox(height: 16),
               ],
               if (names.isEmpty) const Text('暂无步骤日志'),
               if (task['entry_log'] != null)
-                QueueLogView(label: '入口日志', text: '${task['entry_log']}'),
+                QueueLogView(key: ValueKey('${task['id']}:entry'), label: '入口日志', text: '${task['entry_log']}'),
               if (task['stop_log'] != null)
-                QueueLogView(label: '停止日志', text: '${task['stop_log']}'),
+                QueueLogView(key: ValueKey('${task['id']}:stop'), label: '停止日志', text: '${task['stop_log']}'),
               if (task['failureReason'] != null) ...[
                 const SizedBox(height: 16),
                 SelectableText(
@@ -1299,7 +1374,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
               const SizedBox(height: 16),
               SelectableText(
                 '固定版本：${QueuePresentation.version(task)}',
-                style: const TextStyle(fontFamily: 'Menlo', fontSize: 12),
+                style: queueMonospace,
               ),
             ]),
             Builder(builder: (context) {

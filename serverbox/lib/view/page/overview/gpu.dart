@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:server_box/core/gpu_queue/controller.dart';
+import 'package:server_box/core/gpu_queue/monitor.dart';
 import 'package:server_box/core/gpu_queue/presentation.dart';
 import 'package:server_box/data/model/app/tab.dart';
 import 'package:server_box/data/model/server/server_private_info.dart';
@@ -8,6 +9,7 @@ import 'package:server_box/data/provider/app/session_requests.dart';
 import 'package:server_box/data/provider/server/all.dart';
 import 'package:server_box/data/provider/server/single.dart';
 import 'package:server_box/data/res/store.dart';
+import 'package:server_box/view/page/gpu_queue/monitor.dart';
 
 class GpuSummaryPanel extends ConsumerWidget {
   const GpuSummaryPanel({super.key});
@@ -81,11 +83,19 @@ class _GpuTasks extends ConsumerWidget {
             icon: const Icon(Icons.refresh, size: 18)),
         ])),
         if (queue.hasSnapshot) Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 8), child: Wrap(spacing: 8, runSpacing: 6, children: [
-          for (final entry in const {'running': '执行中', 'waiting': '等待资源', 'failed': '需处理'}.entries)
+          for (final entry in QueueSummaryBar.counters.entries)
             Text('${entry.value} ${tasks.where((t) => QueuePresentation.matches(t, entry.key)).length}',
               style: Theme.of(context).textTheme.labelMedium),
         ])),
         const Divider(height: 1),
+        if (queue.hasSnapshot) ...[
+          QueueUsageTile(
+            usage: QueueGpuUsage.of(queue.resources, DateTime.now(), connected: connected),
+            tooltip: '打开 GPU 任务',
+            onTap: onOpen,
+          ),
+          const Divider(height: 1),
+        ],
         Expanded(child: tasks.isEmpty ? Center(child: Padding(padding: const EdgeInsets.all(20),
           child: Text(queue.hasSnapshot ? '当前没有 GPU 任务' : '点击同步，或前往 GPU 任务页检查连接。')))
           : ListView.separated(padding: const EdgeInsets.symmetric(vertical: 4),

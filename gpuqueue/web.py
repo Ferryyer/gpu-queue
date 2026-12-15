@@ -1,4 +1,4 @@
-"""Private HTTP over a Unix socket. Access is through the owner's SSH session."""
+"""Private API over a Unix socket, for the desktop app through the owner's SSH."""
 import fcntl
 from http.server import BaseHTTPRequestHandler
 import json
@@ -10,9 +10,8 @@ import socketserver
 import stat
 from .core import Store, canonical
 from .control import Control, ControlError
-from .host_monitor import HostMonitor
 
-ASSETS = {'/detail-modal.js': ('detail-modal.js','text/javascript; charset=utf-8'), '/monitor.js': ('monitor.js','text/javascript; charset=utf-8'), '/': ('index.html','text/html; charset=utf-8'), '/index.html': ('index.html','text/html; charset=utf-8'), '/style.css': ('style.css','text/css; charset=utf-8'), '/app.js': ('app.js','text/javascript; charset=utf-8'), '/model.js': ('model.js','text/javascript; charset=utf-8')}
+RETIRED = '网页端已下线。请在 Inspire Queue app 的「任务」页查看与操作；任务、队列和日志都已保留。\n'
 SOCKET = Path('/tmp') / f'gpuq-{os.getuid()}' / 'web.sock'
 
 class Handler(BaseHTTPRequestHandler):
@@ -29,7 +28,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
@@ -46,18 +45,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET':
                 if path == '/api/health':
                     return self.reply({'service': 'gpuq', 'owner': pwd.getpwuid(os.getuid()).pw_name, 'uid': os.getuid()})
-                if path == '/api/host':
-                    if not hasattr(self.server, 'host_monitor'):
-                        self.server.host_monitor = HostMonitor()
-                    return self.reply(self.server.host_monitor.state())
                 if path == '/api/state':
                     return self.reply(self.server.control.state())
-                asset = ASSETS.get(path)
-                if asset:
-                    return self.reply((self.server.assets/asset[0]).read_bytes(), content_type=asset[1])
+                if not path.startswith('/api/'):
+                    return self.reply(RETIRED.encode(), 410, 'text/plain; charset=utf-8')
                 return self.reply({'error':'入口不存在'}, 404)
             if self.headers.get('Origin') != 'http://'+host or self.headers.get('X-GPUQ-Action') != '1' or self.headers.get('Sec-Fetch-Site') == 'cross-site':
-                return self.reply({'error':'请在任务网页中操作'}, 403)
+                return self.reply({'error':'请在 Inspire Queue app 中操作'}, 403)
             if self.headers.get('Content-Type','').split(';')[0] != 'application/json':
                 return self.reply({'error':'请求格式无效'}, 400)
             length = int(self.headers.get('Content-Length','0'))
@@ -106,7 +100,7 @@ def serve(store=None, socket_path=SOCKET):
     directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise ValueError('网页 socket 目录必须是本人的 0700 私有目录')
+        raise ValueError('任务接口 socket 目录必须是本人的 0700 私有目录')
     lock = (directory/'web.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
     if socket_path.exists() or socket_path.is_symlink():
@@ -117,6 +111,5 @@ def serve(store=None, socket_path=SOCKET):
     with Server(str(socket_path), Handler) as server:
         os.chmod(socket_path, 0o600)
         server.control = Control(store)
-        server.assets = Path(__file__).resolve().parent.parent/'web'
-        print('GPU queue web ready on private SSH socket.', flush=True)
+        print('GPU queue API ready on private SSH socket.', flush=True)
         server.serve_forever()

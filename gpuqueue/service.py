@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 import time
-from .core import Store, HOME, DEFAULT_ROOT, SITE_URL, TERMINAL, atomic_json, read_json, canonical, document_digest, now
+from .core import Store, HOME, DEFAULT_ROOT, TERMINAL, atomic_json, read_json, canonical, document_digest, now
 from .platform import Markflow, PlatformError
 from .feishu import FeishuAuthError
 from .resources import (

@@ -133,7 +133,10 @@ void main() {
     };
     expect(QueueTarget.fresh(resource, now, connected: true), isTrue);
     expect(QueueTarget.fresh(resource, now, connected: false), isFalse);
-    resource['telemetry']['at'] = 900;
+    // The scheduler still trusts a 180 second old sample.
+    resource['telemetry']['at'] = 820;
+    expect(QueueTarget.fresh(resource, now, connected: true), isTrue);
+    resource['telemetry']['at'] = 819;
     expect(QueueTarget.fresh(resource, now, connected: true), isFalse);
     resource['telemetry']['at'] = 1010;
     expect(QueueTarget.fresh(resource, now, connected: true), isFalse);

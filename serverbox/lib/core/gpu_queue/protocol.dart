@@ -43,7 +43,7 @@ abstract final class QueueProtocol {
   }
 
   /// HTTP over the existing owner's private socket. It has exactly the same
-  /// digest/revision checks and explicit Start authority as the web client.
+  /// digest/revision checks and explicit Start authority for every client.
   static const script = r'''
 import base64,http.client,json,os,socket,sys
 request=json.loads(base64.b64decode(sys.argv[1]))
@@ -90,6 +90,9 @@ abstract final class QueueTarget {
       binding['identity'] == identity && binding['origin'] == origin;
   static String key(String service, String instance) =>
       jsonEncode([service, instance]);
+  /// The scheduler trusts a sample for as long (`FRESH_TTL_S`). A shorter limit
+  /// here would blank readings that it still acts on between two samples.
+  static const freshSeconds = 180;
   static bool fresh(
     Map<String, dynamic> resource,
     DateTime now, {
@@ -100,7 +103,7 @@ abstract final class QueueTarget {
       return false;
     }
     final age = now.millisecondsSinceEpoch / 1000 - at;
-    return age >= -5 && age < 90;
+    return age >= -5 && age <= freshSeconds;
   }
 
   static String? directory(Map<String, dynamic> task) {

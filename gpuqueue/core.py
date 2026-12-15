@@ -14,7 +14,6 @@ from .task_status import PREPARATION_PASSED
 
 HOME = Path.home().resolve()
 DEFAULT_ROOT = HOME / '.local/state/gpuq'
-SITE_URL = 'http://127.0.0.1:8790'
 TERMINAL = {'completed', 'failed', 'interrupted', 'blocked', 'cancelled', 'stopped'}
 
 def now():

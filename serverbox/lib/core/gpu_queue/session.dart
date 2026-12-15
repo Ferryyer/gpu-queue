@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import 'package:server_box/core/gpu_queue/monitor.dart';
 
 enum QueueConnection { existing, automatic, interactive }
 
@@ -42,12 +43,15 @@ class QueueSession extends ChangeNotifier {
   Map<String, dynamic>? health;
   bool diagnosing = false;
   String? diagnosticError;
+  final history = QueueMonitorHistory();
   bool get hasSnapshot => _snapshotIdentity == identity();
   List<Map<String, dynamic>> get tasks =>
       hasSnapshot ? (snapshot['tasks'] as List? ?? []).cast<Map<String, dynamic>>() : [];
   List<Map<String, dynamic>> get resources =>
       hasSnapshot ? (snapshot['heartbeat']?['resources'] as List? ?? [])
           .cast<Map<String, dynamic>>() : [];
+  Map? get heartbeat =>
+      hasSnapshot ? snapshot['heartbeat'] as Map? : null;
   int get revision => snapshot['revision'] as int? ?? 0;
   void _notify() {
     if (!_disposed) notifyListeners();
@@ -84,7 +88,10 @@ class QueueSession extends ChangeNotifier {
       if (_disposed || generation != _transportGeneration) return;
       _validateSnapshot(data);
       snapshot = data;
+      // Samples of another service must not continue this one's trend.
+      if (_snapshotIdentity != identity()) history.clear();
       _snapshotIdentity = identity();
+      history.update(resources, DateTime.now(), connected: true);
       final recovered = !connected;
       connected = true;
       error = null;
@@ -165,7 +172,7 @@ class QueueSession extends ChangeNotifier {
     if (_disposed) throw StateError('任务页已关闭');
     if (acting || loading) throw StateError('正在同步，请稍后重试');
     if (auto && RegExp(r'/(start|reorder|revise|retry)$').hasMatch(path)) {
-      throw StateError('请先切换到 Edit mode');
+      throw StateError('请先切回编辑模式');
     }
     if (!connected || _snapshotIdentity != identity()) {
       throw StateError('任务服务未连接或配置已变化，请先重试');

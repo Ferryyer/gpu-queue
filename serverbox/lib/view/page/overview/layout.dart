@@ -19,9 +19,9 @@ class _OverviewLayoutState extends State<OverviewLayout> {
     const gap = SizedBox(width: 16, height: 16);
     Widget panel(Widget child) => Container(
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
+        color: Theme.of(context).colorScheme.surfaceContainerLow,
         border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(8),
       ),
       clipBehavior: Clip.antiAlias,
       child: child,

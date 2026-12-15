@@ -72,11 +72,3 @@ test('closed reviews are excluded from widget attention counts',()=>{
   {state:'interrupted',review_closed:false},
  ]).attention,1);
 });
-
-test('widget mode defaults safely and creates only local mode links',()=>{
- assert.equal(Model.interactionMode('auto'),'auto');
- for(const value of [undefined,'edit','start','auto\n'])assert.equal(Model.interactionMode(value),'edit');
- assert.equal(Model.queueURL(8791,'auto'),'http://127.0.0.1:8791/?mode=auto');
- assert.equal(Model.queueURL('8790','edit'),'http://127.0.0.1:8790/?mode=edit');
- for(const port of [80,8800,'8790/evil',null])assert.throws(()=>Model.queueURL(port,'auto'));
-});

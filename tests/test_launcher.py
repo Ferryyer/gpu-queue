@@ -49,25 +49,25 @@ class LauncherTests(unittest.TestCase):
     def start(self):
         p=subprocess.Popen(['/bin/bash',str(LAUNCHER)],env=self.env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         self.processes.append(p);return p
-    def await_browser(self,p):
+    def await_app(self,p):
         for _ in range(150):
             if (self.root/'opened').exists():return
             if p.poll() is not None:self.fail(p.communicate()[0])
             time.sleep(.1)
-        self.fail('Browser was not opened')
+        self.fail('App was not opened')
     def test_first_launch_connects_and_second_click_reuses_tunnel(self):
-        first=self.start();self.await_browser(first)
+        first=self.start();self.await_app(first)
         second=self.start();out=second.communicate(timeout=10)[0];self.assertEqual(second.returncode,0,out)
         self.assertEqual((self.root/'ssh-calls').read_text().splitlines(),['8790'])
-        self.assertEqual((self.root/'opened').read_text().splitlines(),['http://127.0.0.1:8790/']*2)
+        self.assertEqual((self.root/'opened').read_text().splitlines(),['com.lollipopkit.toolbox']*2)
         first.terminate();first.communicate(timeout=5)
         self.assertFalse((self.root/'ready-8790').exists())
     def test_busy_port_uses_another_local_port_without_killing_other_apps(self):
         self.env['LAUNCHER_TEST_MODE']='conflict'
-        p=self.start();self.await_browser(p)
-        self.assertEqual((self.root/'opened').read_text().strip(),'http://127.0.0.1:8791/')
+        p=self.start();self.await_app(p)
+        self.assertEqual((self.root/'opened').read_text().strip(),'com.lollipopkit.toolbox')
         self.assertEqual((self.root/'ssh-calls').read_text().splitlines(),['8790','8791'])
-    def test_authentication_failure_does_not_open_a_dead_page(self):
+    def test_authentication_failure_does_not_open_the_app(self):
         self.env['LAUNCHER_TEST_MODE']='failure'
         p=self.start();out=p.communicate(timeout=10)[0]
         self.assertEqual(p.returncode,1,out)

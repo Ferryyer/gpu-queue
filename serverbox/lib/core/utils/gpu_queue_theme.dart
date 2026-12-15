@@ -31,6 +31,8 @@ ThemeData gpuQueueTheme(ThemeData base) {
         onPrimary: Color(dark ? 0xFF222321 : 0xFFFFFFFF),
         primaryContainer: Color(dark ? 0xFF42332E : 0xFFF4E8E2),
         onPrimaryContainer: text,
+        secondaryContainer: Color(dark ? 0xFF42332E : 0xFFF4E8E2),
+        onSecondaryContainer: text,
         secondary: Color(dark ? 0xFF9FC4AB : 0xFF3D7156),
         error: Color(dark ? 0xFFFFA095 : 0xFFB83B32),
       );
@@ -61,6 +63,7 @@ ThemeData gpuQueueTheme(ThemeData base) {
   return base.copyWith(
     colorScheme: scheme,
     scaffoldBackgroundColor: background,
+    canvasColor: panel,
     cardColor: panel,
     dividerColor: divider,
     textTheme: body.copyWith(
