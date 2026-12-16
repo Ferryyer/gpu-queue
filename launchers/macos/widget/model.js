@@ -1,10 +1,5 @@
 /* Shared, platform-independent connection state machine. */
 var GPUQWidget = (function () {
-    function interactionMode(value) { return value === 'auto' ? 'auto' : 'edit'; }
-    function queueURL(port, mode) {
-        if (!Number.isInteger(Number(port)) || Number(port) < 8790 || Number(port) > 8799) throw new Error('Invalid local port');
-        return 'http://127.0.0.1:' + Number(port) + '/?mode=' + interactionMode(mode);
-    }
     function identity(data) {
         return data && data.service === 'gpuq' && data.owner === 'linlishuo' && data.uid === 21005;
     }
@@ -96,7 +91,7 @@ var GPUQWidget = (function () {
         if (!this.handle) return;
         this.epoch++; this.pending = false;
         var handle = this.handle; this.handle = null; this.io.stop(handle);
-        this.phase = 'offline'; this.data = null; this.note = '网页连接已断开，服务器任务继续运行';
+        this.phase = 'offline'; this.data = null; this.note = '连接已断开，服务器任务继续运行';
         this.render();
     };
     Controller.prototype.close = function () {
@@ -110,7 +105,7 @@ var GPUQWidget = (function () {
             this.phase = 'auth'; this.note = '登录尚未完成，点击完成登录重试'; this.render(); return;
         }
         if (this.phase === 'connecting' && this.io.now() - this.connectingAt > 180000) {
-            this.disconnect(); this.phase = 'error'; this.note = '网页暂未响应，稍后点击连接重试'; this.render(); return;
+            this.disconnect(); this.phase = 'error'; this.note = '任务服务暂未响应，稍后点击连接重试'; this.render(); return;
         }
         if (this.phase === 'discovering' && !this.discover.length) { this.begin(8790); return; }
         var port = this.phase === 'discovering' ? this.discover.shift() : this.port;
@@ -141,6 +136,6 @@ var GPUQWidget = (function () {
             self.render();
         });
     };
-    return {interactionMode: interactionMode, queueURL: queueURL, identity: identity, counts: counts, sshArgs: sshArgs, Controller: Controller};
+    return {identity: identity, counts: counts, sshArgs: sshArgs, Controller: Controller};
 }());
 if (typeof module !== 'undefined') module.exports = GPUQWidget;

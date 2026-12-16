@@ -26,7 +26,7 @@ def main():
         (harness/'pubspec.yaml').write_text("name: queue_protocol_checks\nenvironment:\n  sdk: '>=3.11.0 <4.0.0'\ndependencies:\n  flutter:\n    sdk: flutter\n  logging: ^1.3.0\n"+ui+"dev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n  uses-material-design: true\n")
         names = ['queue_protocol_test.dart', 'queue_session_test.dart', 'queue_presentation_test.dart', 'mac_update_release_test.dart', 'mac_update_bridge_test.dart', 'local_calendar_test.dart', 'result_preview_test.dart', 'system_power_test.dart']
         if args.widgets:
-            names += ['queue_resource_widget_test.dart', 'queue_workspace_widget_test.dart', 'feishu_task_widget_test.dart', 'overview_layout_test.dart']
+            names += ['queue_resource_widget_test.dart', 'queue_workspace_widget_test.dart', 'feishu_task_widget_test.dart', 'overview_layout_test.dart', 'queue_monitor_test.dart']
         for name in names:
             source = (ROOT/'serverbox/test/unit/app'/name).read_text()
             (harness/'test'/name).write_text(source)
@@ -44,16 +44,23 @@ def main():
         logger_lib = harness/'test_support/lib'
         logger_lib.mkdir(parents=True)
         (logger_lib/'fl_lib.dart').write_text(
-            "import 'package:logging/logging.dart';\n\n"
+            "import 'package:logging/logging.dart';\n"
+            + ("export 'src/view/widget/segmented.dart';\n" if args.widgets else '')
+            + "\n"
             "abstract final class Loggers {\n"
             "  static final app = Logger('App');\n"
             "}\n"
         )
+        if args.widgets:
+            for name in ['component_styles.dart', 'widget/segmented.dart']:
+                target = logger_lib/'src/view'/name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text((ROOT/'serverbox/packages/fl_lib/lib/src/view'/name).read_text())
         # Exercise the real server_box sources through the minimal package graph.
         config = harness/'.dart_tool/package_config.json'
         packages = json.loads(config.read_text())
         packages['packages'].append({'name': 'server_box', 'rootUri': (ROOT/'serverbox').as_uri(), 'packageUri': 'lib/', 'languageVersion': '3.11'})
-        packages['packages'].append({'name': 'fl_lib', 'rootUri': logger_lib.parent.as_uri(), 'packageUri': 'lib/', 'languageVersion': '3.11'})
+        packages['packages'].append({'name': 'fl_lib', 'rootUri': logger_lib.parent.as_uri(), 'packageUri': 'lib/', 'languageVersion': '3.13'})
         config.write_text(json.dumps(packages))
         subprocess.run([args.flutter, 'test', '--no-pub'], cwd=harness, check=True)
 

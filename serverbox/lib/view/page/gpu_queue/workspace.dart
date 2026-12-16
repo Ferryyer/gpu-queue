@@ -1,3 +1,4 @@
+import 'package:fl_lib/fl_lib.dart' show SegmentedTab, SegmentedTabs;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -42,22 +43,6 @@ class QueueWelcome extends StatelessWidget {
   );
 }
 
-class QueueOverview extends StatelessWidget {
-  const QueueOverview({super.key, required this.tasks, required this.filter, required this.onFilter});
-  final List<Map<String, dynamic>> tasks;
-  final String filter;
-  final ValueChanged<String> onFilter;
-  @override
-  Widget build(BuildContext context) => Wrap(spacing: 8, runSpacing: 8, children: [
-    for (final entry in const {'ready': '待你开始', 'waiting': '等待资源', 'running': '执行中', 'failed': '需要处理'}.entries)
-      ChoiceChip(
-        selected: filter == entry.key,
-        label: Text('${entry.value} ${tasks.where((t) => QueuePresentation.matches(t, entry.key)).length}'),
-        onSelected: (selected) => onFilter(selected ? entry.key : 'all'),
-      ),
-  ]);
-}
-
 class QueuePanel extends StatelessWidget {
   const QueuePanel({super.key, required this.child});
   final Widget child;
@@ -84,13 +69,15 @@ class QueueModeSwitch extends StatelessWidget {
   final ValueChanged<bool> onChanged;
 
   @override
-  Widget build(BuildContext context) => SegmentedButton<bool>(
+  Widget build(BuildContext context) => SegmentedTabs<bool>(
     segments: const [
-      ButtonSegment(value: false, label: Text('编辑模式')),
-      ButtonSegment(value: true, label: Text('自动监看')),
+      SegmentedTab(value: false, label: '编辑模式', icon: Icons.edit_outlined),
+      SegmentedTab(value: true, label: 'Auto 模式', icon: Icons.auto_mode),
     ],
-    selected: {auto},
-    onSelectionChanged: (selection) => onChanged(selection.single),
+    selected: auto,
+    onSelected: (value) {
+      if (value != auto) onChanged(value);
+    },
   );
 }
 
@@ -106,12 +93,37 @@ class QueueAutoNotice extends StatelessWidget {
       spacing: 8,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        const Text('自动监看只跟踪已授权任务。切回编辑模式后可开始、编辑或调序。'),
+        const Text('自动同意已开启：准备好的任务会直接开始。切回编辑模式后可编辑或调序。'),
         TextButton(onPressed: onEdit, child: const Text('切回编辑模式')),
       ],
     ),
   );
 }
+
+/// Turning Auto mode on is the consent every later start rests on, so it says
+/// what starts right away.
+Future<bool?> confirmQueueAuto(BuildContext context, int ready) =>
+    showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('开启自动同意？'),
+        content: Text(
+          '${ready == 0 ? '' : '现有 $ready 个准备好的任务会立即开始。\n'}'
+          '之后 Agent 提交的任务准备好后也会直接开始，并按需复用或申请 GPU，不再逐个询问。\n'
+          '只对当前服务器生效，app 运行并保持连接时有效。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('开启'),
+          ),
+        ],
+      ),
+    );
 
 Future<bool?> confirmQueueCleanup(BuildContext context, int count) =>
     showDialog<bool>(
@@ -236,6 +248,118 @@ class _QueueTaskListState extends State<QueueTaskList> {
   }
 }
 
+/// Names the rows below it. The first one stands where a table head would.
+class QueueSectionHeader extends StatelessWidget {
+  const QueueSectionHeader({super.key, required this.group, required this.count});
+  final QueueTaskGroup group;
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Semantics(
+      header: true,
+      child: Container(
+        color: theme.colorScheme.surface,
+        padding: const EdgeInsets.symmetric(horizontal: 19, vertical: 8),
+        child: Row(
+          children: [
+            Text('${group.label} $count', style: const TextStyle(fontSize: 12)),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                group.caption,
+                textAlign: TextAlign.right,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The fixed flow of one task. Choosing a step opens its log.
+class QueueStepList extends StatelessWidget {
+  const QueueStepList({super.key, required this.task, required this.onStep});
+  final Map<String, dynamic> task;
+  final ValueChanged<int> onStep;
+
+  static IconData iconFor(QueueStepState state) => switch (state) {
+    QueueStepState.done => Icons.check_circle_outline,
+    QueueStepState.current => Icons.play_circle_outline,
+    QueueStepState.stopping || QueueStepState.stopped => Icons.stop_outlined,
+    QueueStepState.failed || QueueStepState.interrupted => Icons.close,
+    QueueStepState.unknown => Icons.help_outline,
+    QueueStepState.skipped => Icons.remove,
+    QueueStepState.pending => Icons.radio_button_unchecked,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context), colors = theme.colorScheme;
+    final names = task['steps'] as List? ?? const [];
+    if (names.isEmpty) return const SizedBox.shrink();
+    final states = [
+      for (var i = 0; i < names.length; i++) QueuePresentation.stepState(task, i),
+    ];
+    final done = states.where((state) => state == QueueStepState.done).length;
+    Color tint(QueueStepState state) => switch (state) {
+      QueueStepState.done => colors.secondary,
+      QueueStepState.current => colors.primary,
+      QueueStepState.failed || QueueStepState.interrupted => colors.error,
+      _ => colors.onSurfaceVariant,
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(child: Text('执行步骤', style: theme.textTheme.titleMedium)),
+            Text('$done / ${names.length} 已完成', style: theme.textTheme.bodySmall),
+          ],
+        ),
+        const SizedBox(height: 4),
+        for (final (index, state) in states.indexed)
+          Tooltip(
+            message: '查看这一步的日志',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(7),
+              onTap: () => onStep(index),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Row(
+                  children: [
+                    Icon(iconFor(state), size: 18, color: tint(state)),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '${names[index]}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      state.label,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: tint(state),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 class QueueStatusBadge extends StatelessWidget {
   const QueueStatusBadge({super.key, required this.task});
   final Map<String, dynamic> task;
@@ -308,6 +432,12 @@ class QueueTaskRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final agent = task['agent'];
+    final facts = [
+      '${task['project'] ?? '未提供项目'}',
+      if (agent is String && agent.isNotEmpty) agent,
+      QueuePresentation.compactRequirements(task),
+    ].join(' · ');
     return Material(
       color: selected ? colors.primaryContainer : colors.surfaceContainerLow,
       child: InkWell(
@@ -361,9 +491,9 @@ class QueueTaskRow extends StatelessWidget {
                         measure.dispose();
                         final metadata = Tooltip(
                           message:
-                              '${task['project'] ?? '未提供项目'} · ${QueuePresentation.compactRequirements(task)}',
+                              facts,
                           child: Text(
-                            '${task['project'] ?? '未提供项目'} · ${QueuePresentation.compactRequirements(task)}',
+                            facts,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: style,
@@ -532,6 +662,8 @@ class QueueTaskOverview extends StatelessWidget {
     required this.actions,
     required this.tasks,
     required this.onOpenTask,
+    this.onStep,
+    this.heartbeat,
     this.serverName,
     this.onBindServer,
     this.onMonitor,
@@ -545,6 +677,8 @@ class QueueTaskOverview extends StatelessWidget {
   final Map<QueueTaskAction, VoidCallback?> actions;
   final List<Map<String, dynamic>> tasks;
   final ValueChanged<Map<String, dynamic>> onOpenTask;
+  final ValueChanged<int>? onStep;
+  final Object? heartbeat;
   final String? serverName;
   final VoidCallback? onBindServer, onMonitor, onTerminal, onDirectory;
   final List<Widget> details;
@@ -601,6 +735,7 @@ class QueueTaskOverview extends StatelessWidget {
             task,
             includeCounters: card.progress.isEmpty,
           ),
+          QueuePresentation.queueReceipt(task, heartbeat),
           QueuePresentation.gpuHandoff(task),
         ].nonNulls)
           Padding(
@@ -641,6 +776,11 @@ class QueueTaskOverview extends StatelessWidget {
                 TextButton(onPressed: openLatest, child: const Text('最新版本')),
             ],
           ),
+        if (onStep case final open?
+            when (task['steps'] as List? ?? const []).isNotEmpty) ...[
+          const SizedBox(height: 12),
+          QueueStepList(task: task, onStep: open),
+        ],
         const SizedBox(height: 12),
         Text('申请资源', style: theme.textTheme.titleMedium),
         const SizedBox(height: 6),
@@ -834,9 +974,60 @@ class QueueTaskActionCard extends StatelessWidget {
   }
 }
 
-class QueueLogView extends StatelessWidget {
+const queueMonospace = TextStyle(
+  fontFamily: 'Menlo',
+  fontFamilyFallback: ['Noto Sans Mono', 'monospace'],
+  fontSize: 12,
+  height: 19 / 12,
+);
+
+/// Follows new output while at the end. Once the reader scrolls up, the place
+/// they are reading stays put, even if the service drops those lines.
+class QueueLogView extends StatefulWidget {
   const QueueLogView({super.key, required this.label, required this.text});
   final String label, text;
+
+  @override
+  State<QueueLogView> createState() => _QueueLogViewState();
+}
+
+class _QueueLogViewState extends State<QueueLogView> {
+  final _scroll = ScrollController();
+  late String _shown = widget.text;
+
+  bool get _held => _shown != widget.text;
+
+  @override
+  void initState() {
+    super.initState();
+    _jump();
+  }
+
+  @override
+  void didUpdateWidget(QueueLogView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.text == _shown) return;
+    final reading =
+        _scroll.hasClients &&
+        _scroll.position.maxScrollExtent - _scroll.offset > 1;
+    // Never keep an offset into text that it was not measured on.
+    if (reading && !widget.text.startsWith(_shown)) return;
+    _shown = widget.text;
+    if (!reading) _jump();
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _jump() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (mounted && _scroll.hasClients) {
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    }
+  });
+
   @override
   Widget build(BuildContext context) => QueuePanel(
     child: Column(
@@ -849,13 +1040,22 @@ class QueueLogView extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  label,
+                  _held ? '${widget.label} · 旧片段' : widget.label,
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ),
               IconButton(
+                tooltip: '查看最新',
+                onPressed: () {
+                  setState(() => _shown = widget.text);
+                  _jump();
+                },
+                icon: const Icon(Icons.vertical_align_bottom),
+              ),
+              IconButton(
                 tooltip: '复制日志',
-                onPressed: () => Clipboard.setData(ClipboardData(text: text)),
+                onPressed: () =>
+                    Clipboard.setData(ClipboardData(text: widget.text)),
                 icon: const Icon(Icons.copy_outlined),
               ),
             ],
@@ -865,20 +1065,13 @@ class QueueLogView extends StatelessWidget {
         SizedBox(
           height: 300,
           child: Scrollbar(
+            controller: _scroll,
             child: SingleChildScrollView(
-              key: PageStorageKey('log:$label'),
+              controller: _scroll,
               padding: const EdgeInsets.all(16),
               child: SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
-                child: SelectableText(
-                  text,
-                  style: const TextStyle(
-                    fontFamily: 'Menlo',
-                    fontFamilyFallback: ['Noto Sans Mono', 'monospace'],
-                    fontSize: 12,
-                    height: 19 / 12,
-                  ),
-                ),
+                child: SelectableText(_shown, style: queueMonospace),
               ),
             ),
           ),

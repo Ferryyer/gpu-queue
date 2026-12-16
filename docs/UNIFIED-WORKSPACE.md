@@ -1,5 +1,7 @@
 # MF-12 · 统一工作台工程与验收
 
+> 网页端已下线并从仓库移除。本页较早章节中关于网页、Chromium 与 `tests/browser_*` 的内容是当时的验证记录，不能再运行。
+
 本分支基于 PR #1 的 `6a0b990`，提供 ServerBox 内的原生任务工作台，替换原有外部浏览器入口。当前为工程候选版 `2.0.2000+2000`；没有生产部署、发布 Release 或生成已验收的 Mac 安装包。
 
 ## 应用内流程
@@ -69,8 +71,7 @@ python3 scripts/native_acceptance.py --stage build
 此次复跑结果：65 项 Python、32 项 Node、19 项 Dart/Flutter 隔离测试通过，应用 `lib` 与新增测试定向 `dart analyze` 无问题，网页构建通过。19 项包含原 11 项协议/会话、6 项呈现边界和 2 项真实监控组件的 Flutter CPU 渲染/弹窗测试。通过以下命令重现：
 
 ```sh
-node scripts/build.mjs
-node --test tests/cloud.test.js tests/monitor.test.js tests/modes.test.cjs tests/widget.test.cjs tests/widget-update.test.cjs
+node --test tests/widget.test.cjs tests/widget-update.test.cjs
 python3 -m unittest discover -s tests -p 'test_*.py'
 python3 scripts/test_queue_dart.py --widgets --flutter <flutter可执行文件>
 cd serverbox

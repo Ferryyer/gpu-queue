@@ -52,13 +52,41 @@ class Cpus extends TimeSeq<SingleCpuCore> {
   double? usedPercent({int coreIdx = 0}) {
     if (!hasWindow || coreIdx >= now.length) return null;
     final total = counterDelta(pre[coreIdx].total, now[coreIdx].total);
-    final idle = counterDelta(pre[coreIdx].idle, now[coreIdx].idle);
-    if (total == null || idle == null || total == 0) return null;
+    if (total == null || total == 0) return null;
+    var idle = now[coreIdx].idle - pre[coreIdx].idle;
+    if (idle < 0) {
+      // A container's idle is worked out from its quota rather than counted,
+      // so at full load it can step back a few ticks between two reads. That
+      // is a full CPU; anything larger is a counter that started over.
+      if (!sharedQuota || -idle > total * 0.1) return null;
+      idle = 0;
+    }
     return (100 - idle / total * 100).clamp(0, 100);
   }
 
   int _coresCount = 0;
   int get coresCount => _coresCount;
+
+  /// Whether the cores are equal slices of one total rather than cores read
+  /// one by one: a container's quota, for which the kernel keeps no per-core
+  /// figures (`cgroup_cpu` in `sbm_parser`). Their count means something;
+  /// telling them apart does not, and neither does a wait for I/O.
+  bool get sharedQuota {
+    if (now.length < 2) return false;
+    final first = now[1];
+    return first.total > 0 &&
+        now.every(
+          (c) => c.nice + c.iowait + c.irq + c.softirq == 0,
+        ) &&
+        now
+            .skip(2)
+            .every(
+              (c) =>
+                  c.user == first.user &&
+                  c.sys == first.sys &&
+                  c.idle == first.idle,
+            );
+  }
 
   double? _user;
   double? get user => _user;

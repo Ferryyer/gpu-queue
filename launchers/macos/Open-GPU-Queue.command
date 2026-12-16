@@ -1,5 +1,5 @@
 #!/bin/bash
-# macOS Finder launcher. Uses only the owner's existing SSH configuration.
+# Login window for the desktop widget. Uses only the owner's existing SSH configuration.
 set -u
 umask 077
 ssh_bin="${GPUQ_SSH_BIN:-/usr/bin/ssh}"
@@ -45,10 +45,10 @@ ready() {
     case "$body" in *'"owner":"linlishuo"'*) ;; *) return 1 ;; esac
     case "$body" in *'"uid":21005'*) ;; *) return 1 ;; esac
 }
-open_page() {
-    "$open_bin" "http://127.0.0.1:$1/" || fail '连接正常，但浏览器未能自动打开。请访问上方本地地址。'
+open_app() {
+    "$open_bin" -b com.lollipopkit.toolbox || printf '未找到 Inspire Queue app。请从 https://github.com/Ferryyer/gpu-queue/releases/latest 安装。\n'
 }
-existing_page() {
+existing_connection() {
     local candidate saved
     saved=''
     if [ -f "$state_dir/port" ]; then saved=$(cat "$state_dir/port"); fi
@@ -57,13 +57,13 @@ existing_page() {
         [ -n "$candidate" ] || continue
         if ready "$candidate"; then
             printf '连接已就绪，正在打开 Inspire Queue。\n'
-            open_page "$candidate"
+            open_app
             return 0
         fi
     done
     return 1
 }
-existing_page && exit 0
+existing_connection && exit 0
 # Serialize connection setup across simultaneous double-clicks. No shared keys.
 if ! mkdir "$lock_dir" 2>/dev/null; then
     old_pid=''
@@ -72,7 +72,7 @@ if ! mkdir "$lock_dir" 2>/dev/null; then
     if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
         printf '另一个启动窗口正在连接，稍等即可。\n'
         for ((attempt=0; attempt<90; attempt++)); do
-            existing_page && exit 0
+            existing_connection && exit 0
             kill -0 "$old_pid" 2>/dev/null || break
             sleep 1
         done
@@ -113,7 +113,7 @@ printf '%s\n' "$config" > "$state_dir/ssh-config-path"
 printf '正在连接你的服务器。首次使用时，请按提示完成原有 SSH 登录。\n'
 connected_port=''
 for port in 8790 8791 8792 8793 8794 8795 8796 8797 8798 8799; do
-    if ready "$port"; then open_page "$port"; exit 0; fi
+    if ready "$port"; then open_app; exit 0; fi
     : > "$log_file"
     "$ssh_bin" -F "$config" -N -T -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -L "127.0.0.1:$port:$remote_socket" "$ssh_host" 2> "$log_file" &
     ssh_pid=$!
@@ -134,17 +134,17 @@ for port in 8790 8791 8792 8793 8794 8795 8796 8797 8798 8799; do
     done
     [ -n "$connected_port" ] && break
     [ "$port_busy" = 1 ] && continue
-    fail 'SSH 已连接，但网页暂时没有响应。请稍后双击重试；服务器上的任务会继续执行。'
+    fail 'SSH 已连接，但任务服务暂时没有响应。请稍后双击重试；服务器上的任务会继续执行。'
 done
 [ -n "$connected_port" ] || fail '本地 8790–8799 端口都已被占用，请关闭自己不用的连接窗口后重试。'
 printf '%s\n' "$connected_port" > "$state_dir/port"
-printf '\n已连接：http://127.0.0.1:%s/\n' "$connected_port"
-open_page "$connected_port"
-printf '\n保持此窗口打开即可使用网页；关闭窗口不会停止服务器上已经启动的任务。\n'
+printf '\n已连接，小组件会继续显示任务状态。\n'
+open_app
+printf '\n保持此窗口打开可维持小组件的连接；关闭窗口不会停止服务器上已经启动的任务。\n'
 rm -f "$lock_dir/pid"
 rmdir "$lock_dir" 2>/dev/null || true
 lock_owned=0
 wait "$ssh_pid"
 ssh_result=$?
 ssh_pid=''
-[ "$ssh_result" = 0 ] || fail '连接已断开。需要查看网页时，再双击启动器即可。'
+[ "$ssh_result" = 0 ] || fail '连接已断开。需要时在小组件中重新连接。'

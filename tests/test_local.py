@@ -89,25 +89,18 @@ class LocalTests(unittest.TestCase):
                 time.sleep(.03)
             self.assertEqual(sock.stat().st_mode & 0o777,0o600)
             self.assertEqual(request('GET','/api/state')[0],200)
-            host_status, host_body = request('GET', '/api/host')
-            self.assertEqual(host_status, 200)
-            host = json.loads(host_body)
-            if sys.platform.startswith('linux'):
-                self.assertTrue(host['available'])
-            else:
-                # The UID thread sampler reads Linux /proc. On a Mac release
-                # runner the HTTP endpoint must report unavailable, not a
-                # successful empty/zero sample.
-                self.assertFalse(host['available'])
-                self.assertIsNone(host['at'])
-            self.assertEqual(request('GET', '/api/host', host='evil.example:8790')[0],403)
-            self.assertEqual(request('GET', '/monitor.js')[0],200)
+            for page in ['/', '/index.html', '/app.js', '/?task=GQ-1']:
+                status, body = request('GET', page)
+                self.assertEqual(status, 410)
+                self.assertIn('Inspire Queue app', body.decode())
+            self.assertEqual(request('GET', '/', host='evil.example:8790')[0], 403)
+            self.assertEqual(request('GET', '/api/host')[0], 404)
             health_status,health_body=request('GET','/api/health')
             self.assertEqual(health_status,200)
             self.assertEqual(json.loads(health_body)['service'],'gpuq')
             self.assertEqual(json.loads(health_body)['uid'],os.getuid())
             self.assertEqual(request('GET','/api/state',host='evil.example:8790')[0],403)
-            self.assertEqual(request('GET','/../gpuqueue/core.py')[0],404)
+            self.assertEqual(request('GET','/../gpuqueue/core.py')[0],410)
             path='/api/tasks/'+self.ids[0]+'/start'
             self.assertEqual(request('POST',path,{'digest':'0'*64})[0],403)
             headers={'Content-Type':'application/json','X-GPUQ-Action':'1','Origin':'http://evil.example'}

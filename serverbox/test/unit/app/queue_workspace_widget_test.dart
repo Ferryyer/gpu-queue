@@ -1,3 +1,4 @@
+import 'package:fl_lib/fl_lib.dart' show SegmentedTabs;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -115,9 +116,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         tester
-            .widget<SegmentedButton<bool>>(find.byType(SegmentedButton<bool>))
+            .widget<SegmentedTabs<bool>>(find.byType(SegmentedTabs<bool>))
             .selected,
-        {false},
+        isFalse,
       );
       expect(handles, findsNWidgets(2));
       Future<TestGesture> dragFirst() async {
@@ -143,7 +144,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(moves, hasLength(1));
 
-      await tester.tap(find.text('自动监看'));
+      await tester.tap(find.text('Auto 模式'));
       await tester.pumpAndSettle();
       expect(handles, findsNothing);
       expect(find.text('切回编辑模式'), findsOneWidget);
@@ -151,6 +152,32 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('auto mode asks first and says what starts at once', (
+    tester,
+  ) async {
+    bool? confirmed;
+    await show(
+      tester,
+      Builder(
+        builder: (context) => TextButton(
+          onPressed: () async => confirmed = await confirmQueueAuto(context, 2),
+          child: const Text('打开'),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('现有 2 个准备好的任务会立即开始'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(confirmed, isFalse);
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开启'));
+    await tester.pumpAndSettle();
+    expect(confirmed, isTrue);
+  });
 
   testWidgets('history cleanup confirms the count and preserves artifacts', (
     tester,
@@ -336,7 +363,7 @@ void main() {
     expect(find.byIcon(Icons.error_outline), findsNothing);
   });
 
-  testWidgets('employee welcome and overview work with large text on narrow screens', (tester) async {
+  testWidgets('employee welcome works with large text on narrow screens', (tester) async {
     for (final dark in [false, true]) {
       var adds = 0, guides = 0;
       await show(tester, QueueWelcome(hasServers: false, onAdd: () => adds++, onGuide: () => guides++), size: const Size(390, 600), scale: 1.5, dark: dark);
@@ -345,15 +372,6 @@ void main() {
       await tester.tap(find.text('员工接入指南'));
       expect(adds, 1);
       expect(guides, 1);
-      expect(tester.takeException(), isNull);
-      String? filter;
-      await show(tester, QueueOverview(tasks: [
-        {'state': 'execution_unknown'}, {'state': 'waiting_gpu'}, {'state': 'completed'},
-      ], filter: 'all', onFilter: (value) => filter = value), size: const Size(390, 600), scale: 1.5, dark: dark);
-      expect(find.text('需要处理 1'), findsOneWidget);
-      expect(find.text('等待资源 1'), findsOneWidget);
-      await tester.tap(find.text('需要处理 1'));
-      expect(filter, 'failed');
       expect(tester.takeException(), isNull);
     }
   });
@@ -386,11 +404,11 @@ void main() {
             ),
             scale: scale,
           );
-          expect(find.text('更新 2026-10-24 12:00:00 UTC'), findsOneWidget);
+          expect(find.text('更新 2026-10-24 20:00 北京时间'), findsOneWidget);
           expect(find.text('失败'), findsOneWidget);
           final row = tester.getRect(find.byType(QueueTaskRow));
           for (final item in [
-            find.text('更新 2026-10-24 12:00:00 UTC'),
+            find.text('更新 2026-10-24 20:00 北京时间'),
             find.text('失败'),
             find.byType(FilledButton),
           ]) {
@@ -996,7 +1014,7 @@ void main() {
     },
   );
 
-  testWidgets('auto monitoring switches to edit without activating start', (
+  testWidgets('auto mode keeps a manual start and the way back to editing', (
     tester,
   ) async {
     final draft = {
@@ -1016,8 +1034,8 @@ void main() {
         ),
       ),
     );
-    expect(find.textContaining('当前正在自动监看'), findsOneWidget);
-    expect(find.byType(FilledButton), findsNothing);
+    expect(find.textContaining('会自动同意并开始'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, '开始运行'), findsOneWidget);
     await tester.tap(find.text('切回编辑模式'));
     await tester.pumpAndSettle();
     expect(starts, 0);

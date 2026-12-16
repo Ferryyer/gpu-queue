@@ -19,7 +19,7 @@ class PersonalInstallTests(unittest.TestCase):
         self.addCleanup(self.folder.cleanup)
         self.home = Path(self.folder.name).resolve()
         self.source = self.home/'code/release with spaces'
-        for name in ['gpuqueue/cli.py', 'gpuqueue/web.py', 'web/index.html']:
+        for name in ['gpuqueue/cli.py', 'gpuqueue/web.py']:
             path = self.source/name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fixture')

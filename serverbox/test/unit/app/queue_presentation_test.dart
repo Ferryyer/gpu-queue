@@ -69,7 +69,7 @@ void main() {
     },
   );
 
-  test('task update time uses real timestamps with a single UTC format', () {
+  test('task update time uses real timestamps with a single Beijing format', () {
     final seconds = now.millisecondsSinceEpoch / 1000;
     for (final value in [
       seconds,
@@ -78,7 +78,7 @@ void main() {
       '2026-10-24T05:00:00-0700',
     ]) {
       final task = <String, dynamic>{'updated_at': value};
-      expect(QueuePresentation.taskUpdated(task), '更新 2026-10-24 12:00:00 UTC');
+      expect(QueuePresentation.taskUpdated(task), '更新 2026-10-24 20:00 北京时间');
       expect(QueuePresentation.taskSortTime(task), now);
     }
     expect(
@@ -104,7 +104,7 @@ void main() {
         'updated_at': value,
         'created_at': '2026-10-24T12:00:00Z',
       };
-      expect(QueuePresentation.taskUpdated(task), '提交 2026-10-24 12:00:00 UTC');
+      expect(QueuePresentation.taskUpdated(task), '提交 2026-10-24 20:00 北京时间');
       expect(QueuePresentation.taskSortTime(task), now);
     }
     expect(QueuePresentation.taskSortTime({}), isNull);
@@ -162,17 +162,7 @@ void main() {
       expect(QueuePresentation.matches(task, 'waiting'), isFalse);
     }
   });
-  test('last sample is the newest real GPU timestamp, regardless of record order', () {
-    final old = resource(age: 86400, status: 'closed');
-    final recent = resource(age: 120, status: 'unknown');
-    final future = resource(age: -60);
-    for (final records in [
-      [old, recent, future, <String, dynamic>{}],
-      [recent, old, future],
-    ]) {
-      expect(QueuePresentation.latestSample(records, now), same(recent));
-    }
-    expect(QueuePresentation.latestSample([{}, future], now), isNull);
+  test('resource status keeps unknown, sampling and closed apart', () {
     expect(QueuePresentation.resourceStatus({'status': 'unknown'}), '采样连接待核查');
     expect(QueuePresentation.resourceStatus({'status': 'unknown', 'monitor': {'state': 'sampling'}}), '正在重新采样');
     expect(QueuePresentation.resourceStatus({'status': 'closed', 'monitor': {'state': 'sampling'}}), '已记录关闭');
@@ -216,7 +206,7 @@ void main() {
     'expired, offline, disconnected and future samples suppress every metric',
     () {
       for (final input in [
-        resource(age: 90),
+        resource(age: 181),
         resource(status: 'closed'),
         resource(age: -6),
       ]) {
@@ -258,20 +248,54 @@ void main() {
       'resources': {'type': '4090联网', 'gpus': 1, 'memory_gb': null},
       'step_records': [{'finished_at': now.millisecondsSinceEpoch / 1000 + 60}],
     };
-    expect(QueuePresentation.taskUpdated(task), '活动 2026-10-24 12:01:00 UTC');
+    expect(QueuePresentation.taskUpdated(task), '活动 2026-10-24 20:01 北京时间');
     expect(QueuePresentation.compactRequirements(task), '4090联网 · 1 GPU · 显存未指定');
     expect(QueuePresentation.matches({'state': 'execution_unknown'}, 'failed'), isTrue);
     expect(QueuePresentation.matches({'state': 'waiting_gpu'}, 'waiting'), isTrue);
     expect(QueuePresentation.nextAction({'state': 'completed'}), contains('平台回执'));
     expect(QueuePresentation.handoff({...task, 'id': 'GQ-test', 'log': 'secret', 'execution': {'workspace': '/private'}}), isNot(contains('/private')));
   });
-  test('step states use Chinese semantics with a safe unknown fallback', () {
-    expect(QueuePresentation.stepStatus('running'), '正在执行');
-    expect(QueuePresentation.stepStatus('completed'), '已完成');
-    expect(QueuePresentation.stepStatus('failed'), '执行失败');
-    expect(QueuePresentation.stepStatus('skipped'), '未执行');
-    expect(QueuePresentation.stepStatus(null), '等待执行');
-    expect(QueuePresentation.stepStatus('new_internal_state'), '状态待核查');
+  test('a step is only settled by its own receipt', () {
+    List<QueueStepState> steps(Map<String, dynamic> task) => [
+      for (var i = 0; i < 3; i++) QueuePresentation.stepState(task, i),
+    ];
+    const done = QueueStepState.done, unknown = QueueStepState.unknown,
+        skipped = QueueStepState.skipped;
+    final first = {'state': 'completed'};
+    expect(steps({'state': 'completed'}), [done, done, done]);
+    expect(steps({'state': 'running', 'stage': 1, 'step_records': [first]}),
+        [done, QueueStepState.current, QueueStepState.pending]);
+    expect(steps({'state': 'failed', 'stage': 1, 'step_records': [first]}),
+        [done, QueueStepState.failed, skipped]);
+    expect(steps({'state': 'failed', 'stage': 1}),
+        [unknown, QueueStepState.failed, skipped]);
+    expect(steps({'state': 'failed'}), [unknown, unknown, unknown]);
+    expect(steps({'state': 'execution_unknown', 'stage': 1, 'step_records': [first]}),
+        [done, unknown, unknown]);
+    expect(steps({'state': 'stopping', 'stage': 1, 'step_records': [first]}),
+        [done, QueueStepState.stopping, unknown]);
+    expect(steps({'state': 'stopped', 'stage': 1, 'step_records': [first, {'state': 'running'}]}),
+        [done, QueueStepState.stopped, skipped]);
+    expect(steps({'state': 'superseded'}), [skipped, skipped, skipped]);
+    expect(steps({'state': 'ready', 'stage': 0}), everyElement(QueueStepState.pending));
+  });
+  test('service notices and queue receipts never claim an unproven dispatch', () {
+    expect(QueuePresentation.serviceNotice(null), isNull);
+    expect(QueuePresentation.serviceNotice({'feishu_auth': {'state': 'ready'}}), isNull);
+    final auth = QueuePresentation.serviceNotice({
+      'error': 'other', 'feishu_auth': {'state': 'blocked', 'message': '登录已过期'},
+    })!;
+    expect(auth.auth, isTrue);
+    expect(auth.detail, startsWith('登录已过期'));
+    expect(QueuePresentation.serviceNotice({'error': '平台超时'})!.auth, isFalse);
+
+    final task = <String, dynamic>{'state': 'waiting_gpu', 'request_uuid': 'r'};
+    Map<String, dynamic> heartbeat(String phase) => {'resources': [{'id': 'r', 'recorded_phase': phase}]};
+    expect(QueuePresentation.queueReceipt({'state': 'queued'}, null), '尚未申请资源 · 尚未投放计算');
+    expect(QueuePresentation.queueReceipt(task, heartbeat('submitted')), '资源申请已提交 · 尚未投放计算');
+    expect(QueuePresentation.queueReceipt({...task, 'claimed_at': 1}, heartbeat('submission_unknown')),
+        '资源申请回执待核查 · 投放回执待核查');
+    expect(QueuePresentation.queueReceipt({'state': 'running'}, null), isNull);
   });
 
   test('the action card uses only the control offered by the server', () {
@@ -298,7 +322,7 @@ void main() {
     expect(card('ready').primary, QueueTaskAction.start);
     expect(card('ready').secondary, isEmpty);
     final manual = card('ready', control: 'withdraw', auto: true);
-    expect(manual.primary, isNull);
+    expect(manual.primary, QueueTaskAction.start);
     expect(manual.secondary, [
       QueueTaskAction.editMode,
       QueueTaskAction.withdrawDraft,

@@ -17,8 +17,8 @@ final queueControllerProvider = Provider.autoDispose
         transportAvailable: ref
             .read(systemPowerProvider)
             .allowsPolling(needsNetwork: needsNetwork),
-        auto: Stores.setting.gpuQueueAuto.fetch(),
-        saveAuto: Stores.setting.gpuQueueAuto.put,
+        autoFor: Stores.setting.gpuQueueAutoApprove.fetch(),
+        saveAuto: Stores.setting.gpuQueueAutoApprove.put,
         identity: () {
           final ssh = ref.read(serverProvider(id)).spi.sshOn;
           return jsonEncode([

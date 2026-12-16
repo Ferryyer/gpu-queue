@@ -62,8 +62,8 @@ def plan_install(source, home, username, uid):
     source = Path(source).resolve()
     if not source.is_relative_to(home):
         raise ValueError('请将发布源码放在本人 HOME 内，不从共享目录或其他账号目录安装')
-    if not all((source/name).is_file() for name in ['gpuqueue/cli.py', 'gpuqueue/web.py', 'web/index.html']):
-        raise ValueError('源码不完整：需要 gpuqueue/ 与 web/ 目录')
+    if not all((source/name).is_file() for name in ['gpuqueue/cli.py', 'gpuqueue/web.py']):
+        raise ValueError('源码不完整：需要 gpuqueue/ 目录')
     tools = {name: tool_path(name, home) for name in ['mf-gpu', 'lark-cli', 'mf-services']}
     python = str(Path(sys.executable).absolute())
     config = {'backend': 'local', 'username': username, 'home': str(home),

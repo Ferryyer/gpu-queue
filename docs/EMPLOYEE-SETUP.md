@@ -55,7 +55,7 @@ mf-services status
 
 - SSH 失败：先核对本人账号、密钥、服务器地址与主机指纹，再连接任务服务。
 - SSH 成功而任务服务不可用：运行 `mf-services validate`、`mf-services status`，核对两项服务是否已启用及最近错误。私有 socket 的 UID 必须对应本人；不要复制别人 socket 路径。
-- 能看到任务但队列不推进：分别核对 `gpuq-web` 与 `gpuq` 服务状态；网页通道成功不代表调度器在运行。查看本人 `~/.local/state/markflow-services/` 下相应日志，避免把完整日志或凭据发到公共群。
+- 能看到任务但队列不推进：分别核对 `gpuq-web` 与 `gpuq` 服务状态；任务接口可用不代表调度器在运行。查看本人 `~/.local/state/markflow-services/` 下相应日志，避免把完整日志或凭据发到公共群。
 - 飞书未授权或组织权限不足：本人按团队指南授权「众解深算」组织；App 安装不会自动完成飞书授权。
 - 本人已有旧服务：保留现有配置与任务库，由维护者核对源码版本后升级；更新 Mac App 不会自动更新 CPU 服务。
 
