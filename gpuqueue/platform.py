@@ -239,6 +239,8 @@ class Markflow:
                     resource['status'] = 'ready'
                 resource['ready_message'] = message.get('message_id')
                 resource['ready_notice_consumed'] = True
+                # Observed, so never earlier than the instance really started.
+                resource['ready_at'] = time.time()
                 continue
             elif re.fullmatch(r'GPU\s*(?:(?:实例|资源)\s*)?已\s*(?:自动)?(?:回收|关闭|终止|销毁)[。！!]?', title):
                 requests = re.findall(r'(?m)^[ \t]*申请[：: \t]+(\S+)[ \t]*\r?$', content)
@@ -521,7 +523,8 @@ class Markflow:
         atomic_json(folder/'request.json', {'fields': fields})
         release_when_done = bool((self.store.metadata('resource_policy') or {}).get('release_when_queue_idle'))
         replacement = {'prior_requests': replacement_ids, 'request': request_id, 'at': now(), 'reason': '旧 GPU 只读探测超时，按用户偏好补申请一次'} if replacement_ids else None
-        authorization = {'source': 'gpuq_browser_start', 'at': task['internal']['approved_at'],
+        source = task['internal'].get('approval_source', 'browser')
+        authorization = {'source': f'gpuq_{source}_start', 'at': task['internal']['approved_at'],
                          'digest': task['digest']}
         if task['internal'].get('approval_receipt_id'):
             authorization.update(source='gpuq_chat_start', receipt_id=task['internal']['approval_receipt_id'])
@@ -580,6 +583,7 @@ class Markflow:
             reserved.update(devices)
         device_returns, allocation_returns = {}, {}
         unverified_allocations = set()
+        closed_devices = {}
         current = time.time()
         unbound_closed_at = 0
         for prior in self.store.tasks():
@@ -592,7 +596,10 @@ class Markflow:
                     unbound_closed_at = max(unbound_closed_at, closed_at or current)
                 elif not allocation_closure(self.resources.get(request, {}), request):
                     unverified_allocations.add(request)
-                    reserved.update(internal.get('gpu_uuids') or [])
+                    # Missing close time stays conservative: treated as closed now.
+                    closed_at = terminal_time(owner_closed.get('at'), current) or current
+                    for device in internal.get('gpu_uuids') or ():
+                        closed_devices[device] = max(closed_at, closed_devices.get(device, 0))
             if not (receipt := internal.get('gpu_return')):
                 continue
             at = receipt['at']
@@ -624,7 +631,12 @@ class Markflow:
                 waiting_reason = '等待设备归还后的新 GPU 采样'
                 continue
             gpus = telemetry.get('gpus', [])
-            if reserved.intersection(g['uuid'] for g in gpus) and sum(g['uuid'] not in reserved for g in gpus) < required['gpus']:
+            # An owner-closed task keeps its old allocation blocked (above) and its
+            # devices reserved, except in an allocation requested after the close:
+            # the platform has then handed the physical card out again.
+            blocked = reserved | {device for device, closed_at in closed_devices.items()
+                                  if requested_at is None or requested_at <= closed_at}
+            if blocked.intersection(g['uuid'] for g in gpus) and sum(g['uuid'] not in blocked for g in gpus) < required['gpus']:
                 waiting_reason = '等待前序任务归还 GPU；所需设备仍被占用'
                 continue
             if active:
@@ -632,7 +644,7 @@ class Markflow:
                     continue
                 if time.time()-max(t['internal'].get('dispatched_at', time.time()) for t in active) < 300:
                     continue
-            occupied = reserved | {row[0] for row in telemetry.get('apps', [])}
+            occupied = blocked | {row[0] for row in telemetry.get('apps', [])}
             stale = {gpu['uuid'] for gpu in gpus
                      if telemetry['at'] <= device_returns.get(gpu['uuid'], 0)}
             if stale:

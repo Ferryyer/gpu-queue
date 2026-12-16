@@ -11,6 +11,7 @@ enum QueueTaskAction {
   moveDown('队列向后移动'),
   logs('查看实时日志'),
   stop('停止任务'),
+  stopResume('停止自动续跑'),
   latestReady('前往最新待启动版本'),
   close('确认异常结案'),
   copyError('复制报错给 Agent 排查'),
@@ -205,6 +206,8 @@ abstract final class QueuePresentation {
 
     const saved = '代码和配置已固定版本';
     const webApproval = '你在网页点击了开始，授权执行这一版完整流程';
+    const autoApproval = 'Auto 模式自动同意，授权执行这一版完整流程';
+    const resumeApproval = '按你启动时的自动续跑授权，从检查点继续';
     const chatApproval = '你在飞书对话确认了这一版任务的启动授权';
     const dispatched = '复用可用 GPU，完整流程已提交；每一步成功后才进入下一步';
     const stopRequest = '你在网页请求停止任务；已有产物保留，后续步骤不再执行';
@@ -247,7 +250,7 @@ abstract final class QueuePresentation {
       for (final receipt in receipts)
         if (controlOutcomes[receipt['outcome']] case final label?)
           entry(
-            label,
+            receipt['automatic'] == true ? '已确认实例失联并自动结案' : label,
             receipt['at'],
             [
               if (receipt['attempt'] case {'job': final String job}
@@ -274,6 +277,8 @@ abstract final class QueuePresentation {
       saved,
       ..._preparationEvents,
       webApproval,
+      autoApproval,
+      resumeApproval,
       chatApproval,
       dispatched,
       stopRequest,
@@ -292,7 +297,11 @@ abstract final class QueuePresentation {
         entry(
           task['approval_receipt_id'] != null || events.contains(chatApproval)
               ? '已通过飞书确认启动授权'
-              : '已确认启动授权',
+              : switch (task['approval_source']) {
+                  'auto' => 'Auto 模式已自动同意',
+                  'resume' => '按续跑授权自动开始',
+                  _ => '已确认启动授权',
+                },
           task['approved_at'],
         ),
       if (task['claimed_at'] != null || state == 'dispatching')
@@ -380,6 +389,42 @@ abstract final class QueuePresentation {
                   receipt is Map && receipt['outcome'] == 'review_closed',
             );
   }
+
+  static Map? _resume(Map<String, dynamic> task) =>
+      task['resume'] is Map ? task['resume'] as Map : null;
+
+  /// Whether a later segment may still start by itself.
+  static bool resumeActive(Map<String, dynamic> task) {
+    final resume = _resume(task);
+    final segment = resume?['segment'], limit = resume?['max_attempts'];
+    return segment is int &&
+        limit is int &&
+        segment <= limit &&
+        resume!['stopped_at'] == null &&
+        resume['result'] == null;
+  }
+
+  static String? resumeEvidence(Map<String, dynamic> task) {
+    final resume = _resume(task);
+    if (resume == null) return null;
+    final segment = resume['segment'], limit = resume['max_attempts'];
+    if (segment is! int || limit is! int) return null;
+    final result = resume['result'];
+    if (result is Map && _text(result['reason']) != null) {
+      return result['state'] == 'resumed'
+          ? '第 $segment 段到达平台时限，已自动续跑下一段。'
+          : '自动续跑已停止：${result['reason']}';
+    }
+    if (task['state'] == 'ready' && task['approved_at'] == null) {
+      return '允许自动续跑：开始后若到达平台 18 小时时限，会从检查点继续，'
+          '最多 $limit 次，${resume['expires_days']} 天内有效。';
+    }
+    if (resume['stopped_at'] != null) return '第 $segment 段 · 自动续跑已由你停止。';
+    final expiry = taskTime(resume['expires_at']);
+    return '第 $segment 段 · 还可自动续跑 ${(limit - segment + 1).clamp(0, limit)} 次'
+        '${expiry == null ? '' : '，授权至 ${detailTime(expiry)}'}';
+  }
+
   static bool needsAttention(Map<String, dynamic> task) =>
       !reviewClosed(task) && attentionStates.contains(task['state']);
   static bool canCleanup(Map<String, dynamic> task) =>
@@ -634,12 +679,19 @@ abstract final class QueuePresentation {
     final latestReady = _text(task['latest_ready_id']);
     const summary = QueueTaskAction.copySummary;
     final retry = !auto && task['version_action'] == 'retry';
+    final resume = resumeActive(task);
     if (reviewClosed(task)) {
-      final successor = latestReady != task['id'] ? latestReady : null;
+      final result = _resume(task)?['result'];
+      final resumed = result is Map && result['state'] == 'resumed';
+      final successor = resumed
+          ? (latest != task['id'] ? latest : null)
+          : latestReady != task['id'] ? latestReady : null;
       return QueueTaskActionCardData(
-        conclusion: '异常已结案，原任务和产物已保留。',
+        conclusion: resumed ? '到达平台时限，已从检查点自动续跑。' : '异常已结案，原任务和产物已保留。',
         detail: nextAction(task),
-        primary: successor == null ? null : QueueTaskAction.latestReady,
+        primary: successor == null
+            ? null
+            : resumed ? QueueTaskAction.latest : QueueTaskAction.latestReady,
         versionId: successor,
         secondary: [if (retry) QueueTaskAction.retry, QueueTaskAction.logs, summary],
       );
@@ -648,7 +700,7 @@ abstract final class QueuePresentation {
       case 'ready':
         return QueueTaskActionCardData(
           conclusion: '准备就绪，点击开始后将复用或申请所需 GPU。',
-          detail: auto ? 'Auto 模式会自动同意并开始。没有自动开始时，可手动点击开始。' : null,
+          detail: auto ? 'Auto 模式由服务器自动同意，通常几秒内开始。' : null,
           primary: QueueTaskAction.start,
           secondary: [
             if (auto) QueueTaskAction.editMode,
@@ -676,6 +728,7 @@ abstract final class QueuePresentation {
           secondary: [
             if (action == 'withdraw') QueueTaskAction.removeFromQueue,
             if (action == 'stop') QueueTaskAction.stop,
+            if (resume) QueueTaskAction.stopResume,
             if (!auto && queueRank != null) ...[
               QueueTaskAction.moveUp,
               QueueTaskAction.moveDown,
@@ -731,6 +784,7 @@ abstract final class QueuePresentation {
           primary: QueueTaskAction.logs,
           secondary: [
             if (action == 'stop') QueueTaskAction.stop,
+            if (resume && state != 'stopping') QueueTaskAction.stopResume,
             if (action == 'close') QueueTaskAction.close,
           ],
         );
@@ -751,7 +805,9 @@ abstract final class QueuePresentation {
           },
           reason: _text(task['failureReason']) ?? phase,
           detail: unresolved
-              ? '原执行可能仍占用 GPU，后续任务可能需要等待资源。'
+              ? resume && state == 'execution_unknown'
+                    ? '确认实例已过平台时限且失联后，会从检查点自动续跑，无需操作。'
+                    : '原执行可能仍占用 GPU，后续任务可能需要等待资源。'
               : '这一版不会自动重跑，后续任务按队列调度。',
           primary: successor != null
               ? QueueTaskAction.latestReady

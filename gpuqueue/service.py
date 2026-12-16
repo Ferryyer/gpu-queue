@@ -14,6 +14,8 @@ from .resources import (
     allocation_closure, gpu_work_pending, original_dispatch, published_resources,
     recover_closed_dispatch, terminal_time,
 )
+from .resume import AutoResume
+from .events import TaskEvents
 from .runner import verify_handoff_outputs
 from .task_status import display_time, execution_progress
 
@@ -70,6 +72,7 @@ class Service:
         self.checked_at = None
         self._control = None
         self.cpu_processes = {}
+        self.automation_error = None
 
     @property
     def control(self):
@@ -117,7 +120,13 @@ class Service:
                     local['public']['approval_receipt_id'] = receipt_id
                     local['public']['events'].append('你在飞书对话确认了这一版任务的启动授权')
                 else:
-                    local['public']['events'].append('你在网页点击了开始，授权执行这一版完整流程')
+                    source = remote.get('approval_source')
+                    if source:
+                        local['internal']['approval_source'] = source
+                    local['public']['events'].append({
+                        'auto': 'Auto 模式自动同意，授权执行这一版完整流程',
+                        'resume': '按你启动时的自动续跑授权，从检查点继续',
+                    }.get(source, '你在网页点击了开始，授权执行这一版完整流程'))
             if remote.get('claimed_at'):
                 local['internal']['claimed_at'] = remote['claimed_at']
             if remote.get('stopped_at'):
@@ -944,6 +953,18 @@ class Service:
         if changed:
             self.platform.persist()
 
+    def automate(self):
+        """Standing consents. A failure here must not hold up reconciliation."""
+        message = None
+        for run in (lambda: self.control.approve_ready(), AutoResume(self).process, TaskEvents(self).process):
+            try:
+                run()
+            except Exception as error:
+                message = redact(type(error).__name__+': '+str(error))[:400]
+                if message != self.automation_error:
+                    print('Queue automation: '+message, flush=True)
+        self.automation_error = message
+
     def cycle(self):
         try:
             self.tick()
@@ -965,6 +986,8 @@ class Service:
                     previous = deepcopy(task)
                     task['public']['phase'] = message if isinstance(error, FeishuAuthError) else 'GPU 申请或状态核查未完成；已暂停新增申请：'+message
                     self.save_if_changed(task, previous)
+        if self._control is not None:
+            self.automate()
         # tick publishes before platform I/O to read start decisions. Publish
         # again afterwards so failures and recovered states reach the UI now.
         self.checked_at = now()

@@ -1034,7 +1034,7 @@ void main() {
         ),
       ),
     );
-    expect(find.textContaining('会自动同意并开始'), findsOneWidget);
+    expect(find.textContaining('由服务器自动同意'), findsOneWidget);
     expect(find.widgetWithText(FilledButton, '开始运行'), findsOneWidget);
     await tester.tap(find.text('切回编辑模式'));
     await tester.pumpAndSettle();

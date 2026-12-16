@@ -32,7 +32,7 @@ abstract final class QueueProtocol {
 
   static String command(String path, [Map<String, dynamic>? body]) {
     if (!RegExp(
-      r'^/api/(state|health|queue/reorder|tasks/cleanup|tasks/GQ-[a-f0-9]{16}/(start|withdraw|stop|close|delete|revise|retry))$',
+      r'^/api/(state|health|queue/(reorder|auto)|tasks/cleanup|tasks/GQ-[a-f0-9]{16}/(start|withdraw|stop|close|delete|revise|retry|resume-stop))$',
     ).hasMatch(path)) {
       throw ArgumentError.value(path, 'path');
     }

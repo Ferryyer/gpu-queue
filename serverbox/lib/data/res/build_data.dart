@@ -3,6 +3,6 @@
 
 abstract class BuildData {
   static const String name = "Inspire Queue";
-  static const String version = "2.0.2026";
-  static const int build = 2026;
+  static const String version = "2.0.2027";
+  static const int build = 2027;
 }

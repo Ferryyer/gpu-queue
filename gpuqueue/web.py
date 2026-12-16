@@ -63,6 +63,11 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(r'/api/tasks/(GQ-[a-f0-9]{16})/start', path)
             if match:
                 return self.reply(self.server.control.start(match[1], data.get('digest')))
+            match = re.fullmatch(r'/api/tasks/(GQ-[a-f0-9]{16})/resume-stop', path)
+            if match:
+                return self.reply(self.server.control.stop_resume(match[1], data.get('digest')))
+            if path == '/api/queue/auto':
+                return self.reply(self.server.control.set_auto(data.get('enabled')))
             match = re.fullmatch(r'/api/tasks/(GQ-[a-f0-9]{16})/(revise|retry)', path)
             if match:
                 digest = data.pop('digest', None)

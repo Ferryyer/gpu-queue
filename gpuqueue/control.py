@@ -7,6 +7,7 @@ import time
 
 from .core import Store, canonical, now, atomic_json, read_json, TERMINAL
 from .resources import recover_closed_dispatch, terminal_time
+from .resume import expires_at
 from .task_status import STATE_PHASES, archived_progress, display_time, preparation_event
 
 LIVE = {'ready', 'queued', 'waiting_gpu', 'checking_resources'}
@@ -18,6 +19,7 @@ EXCEPTION_STATES = {'failed', 'interrupted'}
 OWNER_SETTLED_STATES = {'execution_unknown', 'stopping', 'blocked'}
 EXECUTION_HEARTBEAT_TIMEOUT = 180
 STOP_CONFIRM_SECONDS = 60
+RECEIPT_GRACE_SECONDS = 600
 OUTCOMES = {'withdraw': 'withdrawn', 'stop': 'stop_requested', 'close': 'review_closed'}
 
 def execution_phase(task, internal):
@@ -129,8 +131,24 @@ def execution_attempt(task, internal):
             'request': internal.get('request_uuid'), 'job': internal.get('job_uuid'),
             'dispatch': internal.get('dispatch')}
 
+def receipt_missing(task):
+    """A finished task whose GPU return receipt never arrived.
+
+    The owner may close it after a grace period. The allocation stays
+    unverified (not reused) until the platform reports it closed; only the
+    queue stops waiting on this task.
+    """
+    if task['state'] not in DELETABLE or task.get('gpu_handoff') != 'awaiting_receipt':
+        return False
+    current = time.time()
+    stamp = terminal_time(task.get('phase_updated_at'), current)
+    return stamp is not None and current - stamp >= RECEIPT_GRACE_SECONDS
+
+
 def can_settle_exception(task, internal, resource):
     current = time.time()
+    if receipt_missing(task):
+        return True
     probe_timeout = resource.get('probe_timeout') or resource.get('probe_timeout_at')
     if task['state'] == 'stopping':
         stop_at = terminal_time(task['stop_requested_at'], current)
@@ -169,10 +187,13 @@ def action_snapshot(task, internal, actor, resource):
         action = 'stop' if may_execute(task, internal) else 'withdraw'
     else:
         return None
-    return {'task': task['id'], 'digest': task['digest'], 'state': state, 'action': action,
-            'approved_at': task['approved_at'], 'stop_requested_at': task['stop_requested_at'],
-            'stopped_at': task['stopped_at'], 'attempt': execution_attempt(task, internal),
-            'actor': actor}
+    snapshot = {'task': task['id'], 'digest': task['digest'], 'state': state, 'action': action,
+                'approved_at': task['approved_at'], 'stop_requested_at': task['stop_requested_at'],
+                'stopped_at': task['stopped_at'], 'attempt': execution_attempt(task, internal),
+                'actor': actor}
+    if action == 'close' and receipt_missing(task):
+        snapshot['receipt_missing'] = True
+    return snapshot
 
 class Control:
     def __init__(self, store=None):
@@ -181,7 +202,7 @@ class Control:
             db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS controls (id TEXT PRIMARY KEY REFERENCES tasks(id), approved_at TEXT, claimed_at TEXT, position INTEGER NOT NULL DEFAULT 0)')
             columns = {r[1] for r in db.execute('PRAGMA table_info(controls)')}
-            for column in ['stop_at', 'stopped_at', 'approval_receipt_id', 'approval_digest']:
+            for column in ['stop_at', 'stopped_at', 'approval_receipt_id', 'approval_digest', 'approval_source']:
                 if column not in columns:
                     db.execute('ALTER TABLE controls ADD COLUMN '+column+' TEXT')
             db.execute('CREATE TABLE IF NOT EXISTS queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
@@ -189,6 +210,8 @@ class Control:
             db.execute('CREATE TABLE IF NOT EXISTS queue_audit (id INTEGER PRIMARY KEY,task_id TEXT,action TEXT NOT NULL,at TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS task_deletions (id TEXT PRIMARY KEY REFERENCES tasks(id),digest TEXT NOT NULL,deleted_at TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS task_action_receipts (token TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),receipt TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS resume_chain (id TEXT PRIMARY KEY REFERENCES tasks(id),root_id TEXT NOT NULL,previous_id TEXT NOT NULL,segment INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS resume_stops (root_id TEXT PRIMARY KEY REFERENCES tasks(id),at TEXT NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS task_action_receipts_task ON task_action_receipts(task_id)')
 
     @staticmethod
@@ -217,6 +240,8 @@ class Control:
         versions = {row['id']: row for row in rows('task_versions')}
         successors = {row['previous_id']: row['id'] for row in versions.values() if row['previous_id']}
         controls = {row['id']: dict(row) for row in rows('controls')}
+        chains = {row['id']: row for row in rows('resume_chain')}
+        resume_stops = {row['root_id']: row['at'] for row in rows('resume_stops')}
         tasks = []
         receipts = {}
         replacements = {}
@@ -260,6 +285,17 @@ class Control:
             if control.get('approval_receipt_id'):
                 task['approval_receipt_id'] = control['approval_receipt_id']
                 task['approval_digest'] = control.get('approval_digest')
+            if control.get('approval_source'):
+                task['approval_source'] = control['approval_source']
+            if policy := record.get('resume'):
+                chain = chains.get(task_id)
+                root = chain['root_id'] if chain else task_id
+                approved = controls.get(root, {}).get('approved_at')
+                task['resume'] = {
+                    'root_id': root, 'segment': chain['segment'] if chain else 1,
+                    'max_attempts': policy['max_attempts'], 'expires_days': policy['expires_days'],
+                    'expires_at': expires_at(approved, policy).isoformat() if approved else None,
+                    'stopped_at': resume_stops.get(root), 'result': internal.get('resume_result')}
             version = versions.get(task_id)
             if version and version['withdrawn_at']:
                 task.update(state='withdrawn', withdrawn_at=version['withdrawn_at'])
@@ -273,6 +309,14 @@ class Control:
                 task.update(phase='已异常结案', phase_updated_at=closed_at)
             if not task.get('progress') and task['state'] in DELETABLE | {'starting', 'running', 'execution_unknown'}:
                 task['progress'] = archived_progress(task.get('step_records', []), task['phase_updated_at'])
+            if browser and task_id in hidden:
+                # A cleaned-up record can still hold the queue while its GPU
+                # receipt is missing. Expose only that close action for it.
+                request = internal.get('request_uuid') or task.get('request_uuid')
+                snapshot = action_snapshot(task, internal, actor, allocation_records.get(request, {}))
+                if snapshot and snapshot.get('receipt_missing'):
+                    token = hashlib.sha256(canonical(snapshot).encode()).hexdigest()
+                    task['control_action'] = {**snapshot, 'token': token}
             if browser and task_id not in hidden:
                 if isinstance(task.get('events'), list):
                     task['events'] = [preparation_event(event, task['state']) for event in task['events']]
@@ -331,10 +375,11 @@ class Control:
         heartbeat = self.read_heartbeat(db)
         tasks = self.task_views(db, snapshots, heartbeat=heartbeat, browser=browser)
         tasks.sort(key=lambda task: task['position'])
-        capabilities = {'task_delete': True}
+        capabilities = {'task_delete': True, 'auto_mode': True, 'resume': True}
         if browser:
             capabilities['task_control_receipts'] = True
-        return {'revision': self.revision(db), 'tasks': tasks, 'heartbeat': heartbeat, 'capabilities': capabilities}
+        return {'revision': self.revision(db), 'tasks': tasks, 'heartbeat': heartbeat, 'capabilities': capabilities,
+                'auto_mode': self._auto_mode(db)}
 
     @staticmethod
     def audit_version(db, task_id, action):
@@ -494,18 +539,120 @@ class Control:
             return self._state(db, browser=True)
 
     @staticmethod
-    def _approve(db, task_id, digest, position, at, receipt_id=None):
+    def _approve(db, task_id, digest, position, at, receipt_id=None, source=None):
         """Write an already validated approval inside the caller's transaction."""
         db.execute('''
-            INSERT INTO controls(id,approved_at,position,approval_receipt_id,approval_digest)
-            VALUES (?,?,?,?,?)
+            INSERT INTO controls(id,approved_at,position,approval_receipt_id,approval_digest,approval_source)
+            VALUES (?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET approved_at=excluded.approved_at,
                 position=excluded.position, approval_receipt_id=excluded.approval_receipt_id,
-                approval_digest=excluded.approval_digest
-        ''', (task_id, at, position, receipt_id, digest if receipt_id else None))
-        action = 'chat_start:'+digest+':'+receipt_id if receipt_id else 'browser_start:'+digest
+                approval_digest=excluded.approval_digest, approval_source=excluded.approval_source
+        ''', (task_id, at, position, receipt_id, digest if receipt_id else None, source))
+        action = 'chat_start:'+digest+':'+receipt_id if receipt_id else (source or 'browser')+'_start:'+digest
         db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
         db.execute('INSERT INTO queue_audit(task_id,action,at) VALUES (?,?,?)', (task_id, action, at))
+
+    @staticmethod
+    def _auto_mode(db):
+        row = db.execute("SELECT value FROM queue_meta WHERE key='auto_mode'").fetchone()
+        return json.loads(row['value']) if row else {'enabled': False, 'changed_at': None}
+
+    def set_auto(self, enabled):
+        """The owner's standing consent, kept here so it holds with every client closed."""
+        if type(enabled) is not bool:
+            raise ControlError('请求格式无效', 400)
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self._auto_mode(db)['enabled'] != enabled:
+                at = now()
+                db.execute("INSERT INTO queue_meta VALUES ('auto_mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           (canonical({'enabled': enabled, 'changed_at': at}),))
+                db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
+                db.execute('INSERT INTO queue_audit(action,at) VALUES (?,?)',
+                           ('owner_auto_mode:'+('on' if enabled else 'off'), at))
+            return self._state(db, browser=True)
+
+    def approve_ready(self):
+        """Auto mode: approve what waits for nothing but a start, oldest first."""
+        with self.store.connect() as db:
+            # Turning Auto mode off takes the same lock, so nothing starts after it.
+            db.execute('BEGIN IMMEDIATE')
+            if not self._auto_mode(db)['enabled']:
+                return []
+            tasks = self._state(db)['tasks']
+            ready = sorted((t for t in tasks if t['state'] == 'ready' and not t['approved_at']
+                            and not t['stop_requested_at'] and not t.get('successor_task_id')),
+                           key=lambda t: t.get('created_at') or '')
+            position = max((t['position'] for t in tasks), default=0)
+            for offset, task in enumerate(ready, 1):
+                self._approve(db, task['id'], task['digest'], position+offset, now(), source='auto')
+            return [t['id'] for t in ready]
+
+    @staticmethod
+    def _chain(db, task_id):
+        row = db.execute('SELECT * FROM resume_chain WHERE id=?', (task_id,)).fetchone()
+        root = row['root_id'] if row else task_id
+        approved = db.execute('SELECT approved_at FROM controls WHERE id=?', (root,)).fetchone()
+        stopped = db.execute('SELECT at FROM resume_stops WHERE root_id=?', (root,)).fetchone()
+        return {'root_id': root, 'segment': row['segment'] if row else 1,
+                'previous_id': row['previous_id'] if row else None,
+                'approved_at': approved['approved_at'] if approved else None,
+                'stopped_at': stopped['at'] if stopped else None}
+
+    def resume_chain(self, task_id):
+        with self.store.connect() as db:
+            return self._chain(db, task_id)
+
+    def stop_resume(self, task_id, digest):
+        """Withdraw the remaining automatic attempts; the running one continues."""
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            task = next((t for t in self._state(db)['tasks'] if t['id'] == task_id), None)
+            if not task or not task.get('resume'):
+                raise ControlError('任务不存在或未开启自动续跑', 404)
+            if task['digest'] != digest:
+                raise QueueChanged('任务版本已变化，请刷新后重试')
+            at = now()
+            if db.execute('INSERT OR IGNORE INTO resume_stops VALUES (?,?)', (task['resume']['root_id'], at)).rowcount:
+                self.audit_version(db, task_id, 'owner_resume_stop:'+digest)
+            return self._state(db, browser=True)
+
+    def approve_resume(self, task_id, previous_id):
+        """Extend the owner's start to the next segment of the identical task."""
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            state = self._state(db)
+            tasks = {t['id']: t for t in state['tasks']}
+            task, previous = tasks.get(task_id), tasks.get(previous_id)
+            chain = self._chain(db, previous_id)
+            if not task or not previous or task.get('previous_task_id') != previous_id:
+                raise QueueChanged('续跑版本已变化')
+            if task['approved_at']:
+                return
+            if task['state'] != 'ready' or task.get('successor_task_id'):
+                raise ControlError('续跑版本已被撤回或修改')
+            if chain['stopped_at'] or previous['stop_requested_at'] or not chain['approved_at']:
+                raise ControlError('你已停止自动续跑')
+            db.execute('INSERT INTO resume_chain VALUES (?,?,?,?)',
+                       (task_id, chain['root_id'], previous_id, chain['segment']+1))
+            position = max((t['position'] for t in state['tasks']), default=0) + 1
+            self._approve(db, task_id, task['digest'], position, now(), source='resume')
+
+    def settle_lost(self, task_id, digest, evidence):
+        """Close an attempt the scheduler has shown to be gone, under the resume consent."""
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            task = next((t for t in self._state(db, include_deleted=True, browser=True)['tasks']
+                         if t['id'] == task_id), None)
+            snapshot = task.get('control_action') if task else None
+            if (not snapshot or task['digest'] != digest or snapshot['action'] != 'close'
+                    or snapshot['state'] != 'execution_unknown' or snapshot['stop_requested_at']):
+                return False
+            receipt = {**snapshot, 'at': now(), 'outcome': 'review_closed', 'evidence': evidence, 'automatic': True}
+            self._settle_owner_close(db, receipt)
+            db.execute('INSERT INTO task_action_receipts VALUES (?,?,?)', (snapshot['token'], task_id, canonical(receipt)))
+            self.audit_version(db, task_id, 'auto_close:'+snapshot['token'])
+            return True
 
     def reorder(self, ids, revision):
         if not isinstance(ids, list) or any(not isinstance(i,str) for i in ids) or len(set(ids)) != len(ids):
@@ -600,7 +747,7 @@ class Control:
                         receipt['actor'] != self.owner() or receipt.get('evidence') != evidence):
                     raise QueueChanged('已确认的操作与本次请求不一致，请刷新详情')
             else:
-                state = self._state(db, browser=True)
+                state = self._state(db, browser=True, include_deleted=action == 'close')
                 task = next((task for task in state['tasks'] if task['id'] == task_id), None)
                 if not task:
                     raise ControlError('任务不存在', 404)
@@ -611,7 +758,7 @@ class Control:
                 receipt = {**snapshot, 'at': at, 'outcome': OUTCOMES[action]}
                 if action == 'close':
                     receipt['evidence'] = evidence
-                    if snapshot['state'] in OWNER_SETTLED_STATES:
+                    if snapshot['state'] in OWNER_SETTLED_STATES or snapshot.get('receipt_missing'):
                         self._settle_owner_close(db, receipt)
                     db.execute("UPDATE queue_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
                 elif action == 'withdraw' and snapshot['state'] == 'ready':
@@ -634,15 +781,20 @@ class Control:
         task_id, at = receipt['task'], receipt['at']
         row = db.execute('SELECT public,internal FROM tasks WHERE id=?', (task_id,)).fetchone()
         public, internal = json.loads(row['public']), json.loads(row['internal'])
-        state = 'stopped' if receipt['state'] == 'stopping' else 'interrupted'
-        if state == 'stopped':
+        prior = receipt['state']
+        state = 'stopped' if prior == 'stopping' else prior if prior in DELETABLE else 'interrupted'
+        if prior == 'stopping':
             db.execute('UPDATE controls SET stopped_at=? WHERE id=?', (at, task_id))
         public.update(state=state, phase='已异常结案', phase_updated_at=at)
+        if receipt.get('receipt_missing'):
+            public['gpu_handoff'] = 'owner_closed'
         for step in public.get('step_records', []):
             if step.get('state') == 'running':
                 step['state'] = state
         internal.update(terminal_reconciled=True, owner_closed={
             'at': at, 'token': receipt['token'], 'actor': receipt['actor'], 'from_state': receipt['state'],
+            **({'automatic': True} if receipt.get('automatic') else {}),
+            **({'receipt_missing': True} if receipt.get('receipt_missing') else {}),
         })
         recover_closed_dispatch(self.store.root, {
             'id': task_id, 'digest': receipt['digest'], 'public': public, 'internal': internal})

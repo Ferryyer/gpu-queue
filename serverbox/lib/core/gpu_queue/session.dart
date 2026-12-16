@@ -17,11 +17,9 @@ class QueueSession extends ChangeNotifier {
   QueueSession({
     required this.request,
     required this.identity,
-    String autoFor = '',
-    required this.saveAuto,
     bool transportAvailable = true,
     bool poll = true,
-  }) : _transportAvailable = transportAvailable, _autoFor = autoFor {
+  }) : _transportAvailable = transportAvailable {
     if (poll) {
       _timer = Timer.periodic(const Duration(seconds: 5), (_) => refresh());
       scheduleMicrotask(refresh);
@@ -29,16 +27,19 @@ class QueueSession extends ChangeNotifier {
   }
   final QueueRequest request;
   final String Function() identity;
-  final void Function(String) saveAuto;
 
-  /// The service the user turned Auto mode on for. Another one, or this one
-  /// pointed elsewhere, has to be turned on again.
-  String _autoFor;
-  bool get auto => _autoFor.isNotEmpty && _autoFor == identity();
+  /// Auto mode lives on the server, which approves by itself. Every client only
+  /// shows and changes that one state, so closing this one changes nothing.
+  bool get autoSupported => _capability('auto_mode');
+  bool get auto =>
+      hasSnapshot &&
+      snapshot['auto_mode'] is Map &&
+      snapshot['auto_mode']['enabled'] == true;
+  bool _capability(String name) =>
+      hasSnapshot &&
+      snapshot['capabilities'] is Map &&
+      snapshot['capabilities'][name] == true;
 
-  /// Versions Auto mode already asked to start. Each is asked for once: a lost
-  /// reply is checked by a person, never replayed.
-  final _autoAsked = <String>{};
   Timer? _timer;
   String? _snapshotIdentity;
   bool _disposed = false;
@@ -66,11 +67,16 @@ class QueueSession extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  void setAuto(bool value) {
-    _autoFor = value ? identity() : '';
-    saveAuto(_autoFor);
-    _notify();
-    unawaited(_approveReady());
+  Future<void> setAuto(bool value) async {
+    // A periodic read may be on its way; it must not turn the switch away.
+    while (loading && !_disposed) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    if (connected && !autoSupported) {
+      throw StateError('任务服务版本较旧，请更新后再使用 Auto 模式');
+    }
+    await action('/api/queue/auto', {'enabled': value});
+    if (auto != value) throw StateError('Auto 模式状态未生效，请刷新后重试');
   }
 
   /// The versions waiting for nothing but a start, oldest first.
@@ -90,26 +96,6 @@ class QueueSession extends ChangeNotifier {
           '${b['created_at'] ?? ''}',
         ),
       );
-
-  /// Auto mode: starts what is ready exactly as the button does, one at a time
-  /// and each from the state the last one returned.
-  Future<void> _approveReady() async {
-    while (!_disposed && auto && connected && !acting && !loading) {
-      final task = awaitingStart
-          .where((task) => !_autoAsked.contains('${task['id']}:${task['digest']}'))
-          .firstOrNull;
-      if (task == null) return;
-      _autoAsked.add('${task['id']}:${task['digest']}');
-      try {
-        await action('/api/tasks/${task['id']}/start', {
-          'digest': task['digest'],
-        });
-      } catch (_) {
-        // [action] has put it in [error]; the task keeps its start button.
-        return;
-      }
-    }
-  }
 
   Future<Map<String, dynamic>> _request(
     String path,
@@ -155,7 +141,6 @@ class QueueSession extends ChangeNotifier {
       loading = false;
       _notify();
       _refreshRecoveredTransport();
-      unawaited(_approveReady());
     }
   }
 

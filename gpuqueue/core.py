@@ -125,8 +125,8 @@ def validate_runtime_limit(value):
 def normalize(manifest, source='Codex'):
     from .runner import input_index
 
-    if not isinstance(manifest, dict) or manifest.get('schema_version', 1) not in (1, 2, 3):
-        raise ValueError('需要 schema_version=1、2 或 3 的 JSON 任务文件')
+    if not isinstance(manifest, dict) or manifest.get('schema_version', 1) not in (1, 2, 3, 4):
+        raise ValueError('需要 schema_version=1、2、3 或 4 的 JSON 任务文件')
     version = int(manifest.get('schema_version', 1))
     has_smoke = 'smoke' in manifest
     if has_smoke and version < 2:
@@ -140,8 +140,11 @@ def normalize(manifest, source='Codex'):
     runtime_limit = manifest.get('runtime_limit_seconds')
     if version == 3:
         validate_runtime_limit(runtime_limit)
-    if version < 3 and 'runtime_limit_seconds' in manifest:
+    if version != 3 and 'runtime_limit_seconds' in manifest:
         raise ValueError('运行硬时限需要 schema_version=3')
+    if (version == 4) != ('resume' in manifest):
+        # Older clients ignore unknown fields, so they must reject this version.
+        raise ValueError('自动续跑需要 schema_version=4 和 resume 配置')
     if not isinstance(manifest.get('project'), str) or not Path(manifest['project']).is_absolute():
         raise ValueError('project 必须是本人 HOME 内的项目绝对路径')
     project = private_path(manifest['project'], directory=True)
@@ -240,11 +243,11 @@ def normalize(manifest, source='Codex'):
             step['smoke_timeout_seconds'] = timeout
         for argument in argv[1:]:
             position = input_index(argument)
-            if position is not None and (version < 3 or position >= len(inputs)
+            if position is not None and (version != 3 or position >= len(inputs)
                                          or inputs[position]['path'] not in input_files):
                 raise ValueError('{input:N} 需要 schema_version=3 和已固定的普通输入文件')
         if 'weight_input' in raw:
-            if version < 3:
+            if version != 3:
                 raise ValueError('weight_input 需要 schema_version=3')
             weight = str(private_path(string(raw['weight_input'], 'weight_input')))
             if weight not in input_files or argv[1:].count('{weight}') != 1:
@@ -258,6 +261,9 @@ def normalize(manifest, source='Codex'):
     document = {'schema_version': version, 'title': title, 'description': description, 'project': str(project), 'resources': resources, 'steps': normalized_steps, 'files': files, 'inputs': inputs, 'runtimes': list(runtimes.values()), 'submission_key': submission_key, 'runner_sha256': sha(Path(__file__).with_name('runner.py'))}
     if runtime_limit is not None:
         document['runtime_limit_seconds'] = runtime_limit
+    if version == 4:
+        from .resume import validate_resume
+        document['resume'] = validate_resume(manifest['resume'], project)
     digest = document_digest(document)
     return document, digest
 
@@ -279,6 +285,8 @@ def version_document(parent, relation, overrides):
         limit = overrides['runtime_limit_seconds']
         if limit is not None:
             validate_runtime_limit(limit)
+            if 'resume' in doc:
+                raise ValueError('自动续跑的任务不能设置运行硬时限')
             if any(step.get('executor') == 'cpu' for step in doc['steps']):
                 raise ValueError('包含 CPU 收尾步骤的任务不能设置运行硬时限')
             doc.update(schema_version=3, runtime_limit_seconds=limit)
@@ -363,6 +371,7 @@ class Store:
             ' WHERE NOT EXISTS (SELECT 1 FROM task_deletions WHERE task_deletions.id=tasks.id)')
         rows = connection.execute("""SELECT id,digest,public,internal,
             json_extract(doc, '$.runtime_limit_seconds') AS runtime_limit_seconds,
+            json_extract(doc, '$.resume') AS resume,
             EXISTS (SELECT 1 FROM json_each(doc, '$.steps')
                     WHERE json_extract(value, '$.executor') = 'cpu') AS has_cpu_cleanup
             FROM tasks"""+visible+' ORDER BY rowid')
@@ -370,6 +379,7 @@ class Store:
             yield cls.decode(row, include_doc=False) | {
                 'runtime_limit_seconds': row['runtime_limit_seconds'],
                 'has_cpu_cleanup': row['has_cpu_cleanup'],
+                'resume': json.loads(row['resume']) if row['resume'] else None,
             }
 
     def save(self, task):
