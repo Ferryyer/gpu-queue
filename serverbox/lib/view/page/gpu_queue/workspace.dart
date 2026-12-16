@@ -93,7 +93,7 @@ class QueueAutoNotice extends StatelessWidget {
       spacing: 8,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        const Text('自动同意已开启：准备好的任务会直接开始。切回编辑模式后可编辑或调序。'),
+        const Text('Auto 模式已在服务器开启：准备好的任务会直接开始，关闭 app 或 Mac 也有效。'),
         TextButton(onPressed: onEdit, child: const Text('切回编辑模式')),
       ],
     ),
@@ -110,7 +110,8 @@ Future<bool?> confirmQueueAuto(BuildContext context, int ready) =>
         content: Text(
           '${ready == 0 ? '' : '现有 $ready 个准备好的任务会立即开始。\n'}'
           '之后 Agent 提交的任务准备好后也会直接开始，并按需复用或申请 GPU，不再逐个询问。\n'
-          '只对当前服务器生效，app 运行并保持连接时有效。',
+          '允许自动续跑的任务，到达平台时限后也会从检查点继续。\n'
+          '开关保存在服务器上并一直有效，关闭 app 或 Mac 也不影响，直到你切回编辑模式。',
         ),
         actions: [
           TextButton(
@@ -730,6 +731,7 @@ class QueueTaskOverview extends StatelessWidget {
           },
         ),
         for (final evidence in [
+          QueuePresentation.resumeEvidence(task),
           QueuePresentation.phaseEvidence(task),
           QueuePresentation.progressEvidence(
             task,

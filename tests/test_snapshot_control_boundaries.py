@@ -199,7 +199,7 @@ class LocalControlTests(LocalControlFixture):
         tables = [sql.split('(')[0].split()[-1] for sql in self.initialization_sql()
                   if sql.startswith('CREATE TABLE')]
         self.assertCountEqual(tables, ['controls', 'queue_meta', 'queue_audit', 'task_deletions',
-                                       'task_action_receipts'])
+                                       'task_action_receipts', 'resume_chain', 'resume_stops'])
         browser = Control(self.store)
         self.store.statements.clear()
         for _ in range(3):
@@ -243,7 +243,7 @@ class LocalControlTests(LocalControlFixture):
         self.store.statements.clear()
         self.service.sync()
         self.assertEqual([s.split()[-2] for s in self.initialization_sql() if s.startswith('ALTER TABLE')],
-                         ['stop_at', 'stopped_at', 'approval_receipt_id', 'approval_digest'])
+                         ['stop_at', 'stopped_at', 'approval_receipt_id', 'approval_digest', 'approval_source'])
         self.assertEqual(self.store.get(task_id)['internal']['approved_at'], 'approved')
         self.assertEqual(self.store.get(task_id)['internal']['position'], 7)
         self.store.statements.clear()

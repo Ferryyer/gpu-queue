@@ -89,7 +89,6 @@ void main() {
         },
       },
       identity: () => identity,
-      saveAuto: (_) {},
       poll: false,
     );
     addTearDown(session.dispose);
@@ -227,7 +226,6 @@ void main() {
         },
       },
       identity: () => 'fixture',
-      saveAuto: (_) {},
       poll: false,
     );
     addTearDown(session.dispose);

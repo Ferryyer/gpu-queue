@@ -7,7 +7,6 @@ import 'package:server_box/core/gpu_queue/session.dart';
 import 'package:server_box/data/model/server/server_private_info.dart';
 import 'package:server_box/data/provider/server/all.dart';
 import 'package:server_box/data/provider/server/single.dart';
-import 'package:server_box/data/res/store.dart';
 export 'package:server_box/core/gpu_queue/session.dart';
 
 final queueControllerProvider = Provider.autoDispose
@@ -17,8 +16,6 @@ final queueControllerProvider = Provider.autoDispose
         transportAvailable: ref
             .read(systemPowerProvider)
             .allowsPolling(needsNetwork: needsNetwork),
-        autoFor: Stores.setting.gpuQueueAutoApprove.fetch(),
-        saveAuto: Stores.setting.gpuQueueAutoApprove.put,
         identity: () {
           final ssh = ref.read(serverProvider(id)).spi.sshOn;
           return jsonEncode([

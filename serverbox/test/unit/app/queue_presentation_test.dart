@@ -298,6 +298,51 @@ void main() {
     expect(QueuePresentation.queueReceipt({'state': 'running'}, null), isNull);
   });
 
+  test('automatic resume states its limit, its use and how it ended', () {
+    Map<String, dynamic> task(String state, [Map<String, Object?> resume = const {}]) => {
+      'id': 'GQ-0123456789abcdef',
+      'state': state,
+      if (state != 'ready') 'approved_at': '2026-12-16T00:00:00Z',
+      'control_action': {'action': 'stop'},
+      'resume': {
+        'segment': 2, 'max_attempts': 5, 'expires_days': 7,
+        'expires_at': null, 'stopped_at': null, 'result': null, ...resume,
+      },
+    };
+    List<QueueTaskAction> actions(Map<String, dynamic> task) =>
+        QueuePresentation.taskActionCard(task).secondary;
+    String? evidence(Map<String, dynamic> task) =>
+        QueuePresentation.resumeEvidence(task);
+
+    expect(evidence({'state': 'running'}), isNull);
+    expect(evidence(task('ready', {'segment': 1})), contains('最多 5 次，7 天内有效'));
+    expect(evidence(task('running')), contains('第 2 段 · 还可自动续跑 4 次'));
+    expect(actions(task('running')), contains(QueueTaskAction.stopResume));
+    expect(
+      QueuePresentation.taskActionCard(task('execution_unknown')).detail,
+      contains('无需操作'),
+    );
+    final stopped = task('running', {'stopped_at': '2026-12-16T00:00:00Z'});
+    expect(evidence(stopped), contains('已由你停止'));
+    expect(actions(stopped), isNot(contains(QueueTaskAction.stopResume)));
+    expect(evidence(task('running', {'segment': 6})), contains('还可自动续跑 0 次'));
+    final resumed = {
+      ...task('interrupted', {'result': {'state': 'resumed', 'reason': 'x'}}),
+      'review_closed': true,
+      'latest_task_id': 'GQ-fedcba9876543210',
+    };
+    final card = QueuePresentation.taskActionCard(resumed);
+    expect(card.conclusion, contains('自动续跑'));
+    expect(card.primary, QueueTaskAction.latest);
+    expect(card.versionId, 'GQ-fedcba9876543210');
+    expect(
+      evidence(task('interrupted', {
+        'result': {'state': 'stopped', 'reason': '达到上限'},
+      })),
+      '自动续跑已停止：达到上限',
+    );
+  });
+
   test('the action card uses only the control offered by the server', () {
     const id = 'GQ-0123456789abcdef';
     const nextId = 'GQ-fedcba9876543210';

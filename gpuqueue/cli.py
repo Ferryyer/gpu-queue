@@ -56,6 +56,11 @@ def main(argv=None):
     withdraw.add_argument('task_id')
     withdraw.add_argument('--digest', required=True, help='gpuq status 返回的完整快照摘要')
     withdraw.add_argument('--confirmation', required=True, help='gpuq status 的 control_action.token')
+    close = subs.add_parser('close', help='本人授权后，对缺少回执的任务异常结案')
+    close.add_argument('task_id')
+    close.add_argument('--digest', required=True, help='gpuq status 返回的完整快照摘要')
+    close.add_argument('--confirmation', required=True, help='gpuq status 的 control_action.token（action 须为 close）')
+    close.add_argument('--evidence', required=True, help='核查依据与本人授权来源，1–500 字符')
     subs.add_parser('doctor')
     subs.add_parser('auth', help='恢复本人飞书登录并核对任务台成员身份')
     chat = subs.add_parser('chat', help='准备、核验及查询飞书对话启动授权')
@@ -105,6 +110,15 @@ def main(argv=None):
         print(json.dumps({'ok': True, 'task_id': args.task_id, 'state': task.get('state'),
                           'latest_task_id': task.get('latest_task_id'), 'latest_ready_id': task.get('latest_ready_id'),
                           'receipt': state['receipt']},
+                         ensure_ascii=False))
+    elif args.action == 'close':
+        control = Control(Store())
+        receipt = control.confirm_action(args.task_id, args.digest, 'close', args.confirmation, args.evidence)['receipt']
+        state = {**control.state(include_deleted=True), 'receipt': receipt}
+        task = next((t for t in state['tasks'] if t['id'] == args.task_id), {})
+        print(json.dumps({'ok': True, 'task_id': args.task_id, 'state': task.get('state'),
+                          'review_closed': task.get('review_closed'), 'receipt': state['receipt'],
+                          'note': '已异常结案；GPU 是否归还仍以执行器或平台回执为准，相关实例不会被复用。'},
                          ensure_ascii=False))
     elif args.action == 'web':
         from .web import serve as serve_web

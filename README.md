@@ -24,7 +24,7 @@ For the full Mac client, open the [latest release](https://github.com/Ferryyer/g
 
 ### 校验下载 · Verify a download
 
-以 [v2.0.2026](https://github.com/Ferryyer/gpu-queue/releases/tag/v2.0.2026) 为例，在保存 DMG 和同版 `SHA256SUMS` 的目录运行以下命令。其他版本请替换文件名。
+以 [v2.0.2027](https://github.com/Ferryyer/gpu-queue/releases/tag/v2.0.2027) 为例，在保存 DMG 和同版 `SHA256SUMS` 的目录运行以下命令。其他版本请替换文件名。
 
 ```sh
 name=Inspire-Queue-macos-arm64-2025-unsigned.dmg
@@ -49,7 +49,7 @@ For another release, substitute its exact file name. A matching digest confirms 
 | 暂时撤回未启动的草稿 | 在任务详情确认「撤回草稿」，或从 `gpuq status <任务ID>` 核对状态并执行 `gpuq withdraw <任务ID> --digest <完整摘要> --confirmation <control_action.token>`。还可用 `--replaces` 继续修订该草稿。 |
 | 恢复已确认失败的任务 | `gpuq submit --manifest <修复后的清单> --retry-of <失败任务ID>` |
 
-修订成功后，旧草稿移入历史。修订和失败重试都会生成新摘要，成员须在任务台对新版点击「开始」（开启 Auto 模式时由 app 自动同意），或通过已配置的飞书对话重新确认。已获启动授权的任务继续按原队列处理。执行状态待核查时，先确认原执行结果。
+修订成功后，旧草稿移入历史。修订和失败重试都会生成新摘要，成员须在任务台对新版点击「开始」（开启 Auto 模式时由服务器自动同意），或通过已配置的飞书对话重新确认。已获启动授权的任务继续按原队列处理。执行状态待核查时，先确认原执行结果。
 
 ## 查看步骤日志与 GPU 监控
 
@@ -68,9 +68,9 @@ npx skills add Ferryyer/gpu-queue
 ## ServerBox 融合
 
 `serverbox/` 为带 GPU 桥接、账号线程卡片和 Mac 自动重连的完整原生客户端源码。
-原生客户端提供总览、任务、服务器、终端与设置，任务详情在应用内打开关联服务器的 SSH 终端和 SFTP 目录。复用已有安全连接配置；编辑模式下只有点击开始才会批准任务；Auto 模式须由本人确认开启，开启后由 app 自动同意准备好的任务。升级与重连不会自行开启 Auto 模式。
+原生客户端提供总览、任务、服务器、终端与设置，任务详情在应用内打开关联服务器的 SSH 终端和 SFTP 目录。复用已有安全连接配置；编辑模式下只有点击开始才会批准任务；Auto 模式须由本人确认开启，状态保存在服务器，关闭 app 后继续自动同意准备好的任务。任务清单声明 `resume` 时，到达平台时限后会[自动续跑](docs/OPERATIONS.md#自动续跑)。升级与重连不会自行开启 Auto 模式。
 
-主分支 `serverbox/` 中的 [版本声明](serverbox/pubspec.yaml) 为 2.0.2026（build 2026）。构建或排查已发布的客户端时，请按[发布记录](https://github.com/Ferryyer/gpu-queue/releases)选用对应标签和 `unified-release.json` 中的 `sourceCommit`。安装客户端不会替换服务器调度服务。
+主分支 `serverbox/` 中的 [版本声明](serverbox/pubspec.yaml) 为 2.0.2027（build 2027）。构建或排查已发布的客户端时，请按[发布记录](https://github.com/Ferryyer/gpu-queue/releases)选用对应标签和 `unified-release.json` 中的 `sourceCommit`。安装客户端不会替换服务器调度服务。
 关于页捐赠与产品推广已移除；源码中未发现内购或功能订阅锁。
 
 详见 [融合范围与验证](docs/SERVER-MONITOR.md) 和 [原生构建说明](serverbox/README.gpu-console.md)。

@@ -11,7 +11,6 @@ void main() {
     final calls = <(String, Object?)>[];
     final session = QueueSession(
       identity: () => 'test-service',
-      saveAuto: (_) {},
       request: (path, body, _) async {
         calls.add((path, body));
         if (body != null) return reply.future;
@@ -38,7 +37,7 @@ void main() {
   });
   test('diagnosis is read-only and verifies service identity', () async {
     final calls = <String>[];
-    final session = QueueSession(poll: false, identity: () => 'A', saveAuto: (_) {},
+    final session = QueueSession(poll: false, identity: () => 'A',
       request: (path, body, connect) async {
         expect(body, isNull);
         expect(connect, QueueConnection.existing);
@@ -56,7 +55,7 @@ void main() {
     var networkAvailable = false;
     var sshConnected = false;
     final calls = <(String, Object?, QueueConnection)>[];
-    final session = QueueSession(identity: () => 'A', saveAuto: (_) {},
+    final session = QueueSession(identity: () => 'A',
       request: (path, body, connection) async {
         calls.add((path, body, connection));
         if (!sshConnected && connection == QueueConnection.automatic) {
@@ -92,7 +91,7 @@ void main() {
 
   test('manual recheck reconnects and refreshes scheduler state', () async {
     final calls = <(String, QueueConnection)>[];
-    final session = QueueSession(poll: false, identity: () => 'A', saveAuto: (_) {},
+    final session = QueueSession(poll: false, identity: () => 'A',
       request: (path, body, connection) async {
         expect(body, isNull);
         calls.add((path, connection));
@@ -113,8 +112,7 @@ void main() {
   test('invalid snapshots are rejected and old identities are hidden', () async {
     var identity = 'A';
     var data = <String, dynamic>{'tasks': [{'id': 'A-task'}]};
-    final session = QueueSession(poll: false, identity: () => identity,
-      saveAuto: (_) {}, request: (_, _, _) async => data);
+    final session = QueueSession(poll: false, identity: () => identity, request: (_, _, _) async => data);
     addTearDown(session.dispose);
     await session.refresh();
     expect(session.tasks.single['id'], 'A-task');
@@ -127,38 +125,15 @@ void main() {
     expect(session.error, contains('不兼容'));
   });
   test(
-    'mode changes, poll and reconnect never post task authorization',
-    () async {
-      final calls = <String>[];
-      final session = QueueSession(
-        poll: false,
-        identity: () => 'A',
-        saveAuto: (_) {},
-        request: (path, body, connect) async {
-          calls.add('$path:${body == null}');
-          return {'tasks': []};
-        },
-      );
-      addTearDown(session.dispose);
-      session.setAuto(true);
-      session.setAuto(false);
-      await session.refresh();
-      await session.refresh(connect: true);
-      expect(calls, ['/api/state:true', '/api/state:true']);
-    },
-  );
-  test(
     'Auto rejects reorder and new versions while retaining start and Stop',
     () async {
       final calls = <String>[];
       final session = QueueSession(
         poll: false,
         identity: () => 'A',
-        autoFor: 'A',
-        saveAuto: (_) {},
         request: (path, body, connect) async {
           calls.add(path);
-          return {'tasks': []};
+          return {'tasks': [], 'auto_mode': {'enabled': true}};
         },
       );
       addTearDown(session.dispose);
@@ -180,101 +155,74 @@ void main() {
       expect(calls, ['/api/state', start, start.replaceAll('start', 'stop')]);
     },
   );
-  group('Auto mode approval', () {
-    // A service that approves what it is asked to, newest task first.
-    late List<Map<String, dynamic>> tasks;
-    late List<(String, Object?)> starts;
-    late List<String> saved;
-    late String destination;
-    late bool lost;
-    QueueSession open({String autoFor = ''}) {
+  group('Auto mode is the server state', () {
+    late bool enabled, supported;
+    late List<(String, Object?)> posts;
+    QueueSession open() {
       final session = QueueSession(
         poll: false,
-        identity: () => destination,
-        autoFor: autoFor,
-        saveAuto: saved.add,
+        identity: () => 'A',
         request: (path, body, _) async {
           if (body != null) {
-            starts.add((path, body['digest']));
-            if (lost) throw TimeoutException('lost acknowledgement');
-            final id = path.split('/')[3];
-            tasks = [
-              for (final task in tasks)
-                task['id'] == id
-                    ? {...task, 'state': 'queued', 'approved_at': 'now'}
-                    : task,
-            ];
+            posts.add((path, body['enabled']));
+            enabled = body['enabled'] as bool;
           }
-          return {'tasks': tasks};
+          return {
+            'tasks': [
+              {'id': 'waiting', 'state': 'ready', 'digest': 'd'},
+            ],
+            'capabilities': {'auto_mode': supported},
+            'auto_mode': {'enabled': enabled},
+          };
         },
       );
       addTearDown(session.dispose);
       return session;
     }
 
-    Map<String, dynamic> ready(String id, String at) => {
-      'id': id, 'state': 'ready', 'digest': 'd-$id', 'created_at': at,
-    };
     setUp(() {
-      tasks = [
-        ready('new', '2026-12-02'),
-        ready('old', '2026-12-01'),
-        {...ready('replaced', '2026-11-30'), 'successor_task_id': 'new'},
-        {...ready('running', '2026-11-29'), 'state': 'running'},
-      ];
-      starts = [];
-      saved = [];
-      destination = 'A';
-      lost = false;
+      enabled = false;
+      supported = true;
+      posts = [];
     });
 
-    test('off by default, then starts each ready version once', () async {
+    test('shows and changes it without starting anything itself', () async {
+      final session = open();
+      expect(session.auto, isFalse);
+      await session.refresh();
+      expect(session.auto, isFalse);
+      await session.setAuto(true);
+      expect(session.auto, isTrue);
+      await session.refresh();
+      await pumpEventQueue();
+      expect(posts, [('/api/queue/auto', true)]);
+
+      // Another client reads the same state, and sees it change.
+      final other = open();
+      await other.refresh();
+      expect(other.auto, isTrue);
+      await session.setAuto(false);
+      await other.refresh();
+      expect(other.auto, isFalse);
+    });
+
+    test('a switch during a periodic read is applied after it', () async {
       final session = open();
       await session.refresh();
-      await pumpEventQueue();
-      expect(starts, isEmpty);
-
-      session.setAuto(true);
-      await pumpEventQueue();
-      expect(starts, [
-        ('/api/tasks/old/start', 'd-old'),
-        ('/api/tasks/new/start', 'd-new'),
-      ]);
-      expect(saved, ['A']);
-
-      tasks = [ready('later', '2026-12-03'), ...tasks];
-      await session.refresh();
-      await pumpEventQueue();
-      expect(starts.last, ('/api/tasks/later/start', 'd-later'));
-      expect(starts, hasLength(3));
-
-      session.setAuto(false);
-      tasks = [ready('manual', '2026-12-04'), ...tasks];
-      await session.refresh();
-      await pumpEventQueue();
-      expect(starts, hasLength(3));
-      expect(saved, ['A', '']);
+      final reading = session.refresh();
+      expect(session.loading, isTrue);
+      await session.setAuto(true);
+      await reading;
+      expect(session.auto, isTrue);
     });
 
-    test('a lost reply is not replayed', () async {
-      tasks = [ready('only', '2026-12-01')];
-      lost = true;
-      final session = open(autoFor: 'A');
-      for (var i = 0; i < 3; i++) {
-        await session.refresh();
-        await pumpEventQueue();
-      }
-      expect(starts, hasLength(1));
-      expect(session.awaitingStart, hasLength(1));
-    });
-
-    test('does not carry over to another service', () async {
-      final session = open(autoFor: 'A');
-      destination = 'B';
+    test('an older service is reported instead of pretending', () async {
+      supported = false;
+      final session = open();
       await session.refresh();
-      await pumpEventQueue();
+      await expectLater(session.setAuto(true), throwsStateError);
+      expect(posts, isEmpty);
       expect(session.auto, isFalse);
-      expect(starts, isEmpty);
     });
   });
   test('uncertain POST outcome is never replayed after reconnect', () async {
@@ -282,7 +230,6 @@ void main() {
     final session = QueueSession(
       poll: false,
       identity: () => 'A',
-      saveAuto: (_) {},
       request: (path, body, connect) async {
         calls.add(path);
         if (body != null) throw TimeoutException('lost acknowledgement');
@@ -306,7 +253,6 @@ void main() {
     final session = QueueSession(
       poll: false,
       identity: () => destination,
-      saveAuto: (_) {},
       request: (path, body, connect) async {
         if (body != null) posts++;
         return {'tasks': []};
@@ -332,7 +278,6 @@ void main() {
       final session = QueueSession(
         poll: false,
         identity: () => destination,
-        saveAuto: (_) {},
         request: (path, body, connect) => response.future,
       );
       addTearDown(session.dispose);
@@ -355,7 +300,6 @@ void main() {
       final session = QueueSession(
         poll: false,
         identity: () => 'A',
-        saveAuto: (_) {},
         request: (path, body, connect) async {
           if (fail) throw StateError('permission denied');
           return {

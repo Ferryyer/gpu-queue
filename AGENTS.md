@@ -16,7 +16,7 @@ Read `REVIEW.md` before modifying queue state, approval, resource lifecycle, or 
 
 ## Core Invariants
 
-- Keep submission and explicit start approval strictly separate; only the owner turning on Auto mode in the app (confirmed, off by default, bound to that service) may stand in for the click, and it must go through the same digest-checked start, once per version. Submission, editing, reconnects and upgrades must never approve a task or turn Auto mode on.
+- Keep submission and explicit start approval strictly separate; two standing consents may stand in for the click, both stored and applied by the service. Auto mode is turned on by the owner in the app (confirmed, off by default). Automatic resume is declared in the manifest (`resume`) and granted by starting that version: it only continues the identical snapshot, within its attempt and time limits, after the platform instance limit, and after the old attempt is fenced. Submission, editing, reconnects, upgrades and failure events must never approve a task or turn Auto mode on.
 - Preserve the one-logical-execution contract across retries, duplicate clicks, and reconnects.
 - Keep `SOURCE-SHA256.json` and `downloads/SHA256SUMS` accurate when modifying tracked release/source files.
 - Never commit SSH keys, host configs, personal task databases, or runtime logs.

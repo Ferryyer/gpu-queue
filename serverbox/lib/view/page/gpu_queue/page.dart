@@ -281,7 +281,25 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         return;
       }
     }
-    queue.setAuto(value);
+    try {
+      await queue.setAuto(value);
+    } catch (e) {
+      _message(e);
+    }
+  }
+
+  Future<void> _stopResume(
+    QueueSession queue,
+    Map<String, dynamic> task,
+  ) async {
+    try {
+      await queue.action('/api/tasks/${task['id']}/resume-stop', {
+        'digest': task['digest'],
+      });
+      _message('已停止自动续跑，当前这一段继续运行');
+    } catch (e) {
+      _message(e);
+    }
   }
 
   Future<void> _start(
@@ -727,7 +745,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
             children: [
               const Divider(),
               if (queue.auto)
-                QueueAutoNotice(onEdit: () => queue.setAuto(false)),
+                QueueAutoNotice(onEdit: () => _setAuto(queue, false)),
               if (queue.error != null)
                 Padding(
                   padding: const EdgeInsets.symmetric(
@@ -1204,7 +1222,10 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
           QueueTaskAction.start: enabled
               ? () => _start(queue, task)
               : null,
-          QueueTaskAction.editMode: () => queue.setAuto(false),
+          QueueTaskAction.editMode: () => _setAuto(queue, false),
+          QueueTaskAction.stopResume: enabled
+              ? () => _stopResume(queue, task)
+              : null,
           for (final action in [QueueTaskAction.revise, QueueTaskAction.retry])
             action: enabled && !queue.auto
                 ? () => _editVersion(
