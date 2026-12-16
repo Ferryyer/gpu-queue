@@ -79,7 +79,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
               SizedBox(height: 16),
               SelectableText(_submitCommands, style: queueMonospace),
               SizedBox(height: 16),
-              Text('任务会出现在「待你开始」。你核对资源和版本并点击开始后，服务器才会复用或申请 GPU。'),
+              Text('任务会出现在「待你开始」。你核对资源和版本并点击开始后，服务器才会复用或申请 GPU。开启 Auto 模式后，准备好的任务会自动开始。'),
             ],
           ),
         ),
@@ -268,6 +268,20 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         context,
       ).showSnackBar(SnackBar(content: Text('$text')));
     }
+  }
+
+  Future<void> _setAuto(QueueSession queue, bool value) async {
+    if (value) {
+      final destination = queue.identity();
+      final confirmed = await confirmQueueAuto(
+        context,
+        queue.awaitingStart.length,
+      );
+      if (confirmed != true || !mounted || destination != queue.identity()) {
+        return;
+      }
+    }
+    queue.setAuto(value);
   }
 
   Future<void> _start(
@@ -612,7 +626,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         final compactToolbar = MediaQuery.sizeOf(context).width < 900;
         final modeSwitch = QueueModeSwitch(
           auto: queue.auto,
-          onChanged: queue.setAuto,
+          onChanged: (value) => _setAuto(queue, value),
         );
         return Scaffold(
           appBar: AppBar(
@@ -960,19 +974,14 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
                                                             current['state'] ==
                                                                 'ready'
                                                             ? Tooltip(
-                                                                message:
-                                                                    queue.auto
-                                                                    ? '请切回编辑模式后开始'
-                                                                    : '点击才授权当前版本',
+                                                                message: '授权并开始当前版本',
                                                                 child: FilledButton(
                                                                   onPressed:
                                                                       connected &&
                                                                           !queue
                                                                               .acting &&
                                                                           !queue
-                                                                              .loading &&
-                                                                          !queue
-                                                                              .auto
+                                                                              .loading
                                                                       ? () => _start(
                                                                           queue,
                                                                           current,
@@ -1192,7 +1201,7 @@ class _GpuQueuePageState extends ConsumerState<GpuQueuePage>
         onOpenTask: (linked) =>
             _openTask(linked, service, queue, servers, !mobile),
         actions: {
-          QueueTaskAction.start: enabled && !queue.auto
+          QueueTaskAction.start: enabled
               ? () => _start(queue, task)
               : null,
           QueueTaskAction.editMode: () => queue.setAuto(false),

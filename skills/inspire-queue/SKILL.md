@@ -51,7 +51,7 @@ python3 scripts/package-widget.py --output-dir ./build/widget
 
 ## Non-Negotiable Safety Contracts (from `REVIEW.md`)
 
-1. **Submission vs. Approval Separation**: Submitting, editing, or reconnecting (`Edit`/`Auto`) must never implicitly approve or start a GPU job. Dispatch requires an explicit approval matching the exact task snapshot, digest, and selected resources.
+1. **Submission vs. Approval Separation**: Submitting, editing, or reconnecting must never implicitly approve or start a GPU job. The one standing approval is Auto mode, which the owner turns on and confirms in the app; agents must never turn it on or rely on it. Dispatch requires an explicit approval matching the exact task snapshot, digest, and selected resources.
 2. **One-Logical-Execution Contract**: Reconcile ambiguous start/submit/stop/release states before retrying so crashes, duplicate clicks, or late responses never launch duplicate GPU runs.
 3. **Resource Ownership**: Verify resource identity and per-user service ownership before mutating or releasing resources; preserve active and approved jobs during teardown.
 4. **Provenance & Hygiene**: Update checksums (`downloads/SHA256SUMS`, `SOURCE-SHA256.json`) whenever tracked artifacts change, and never commit SSH credentials, hostnames, runtime logs, or user task databases.

@@ -17,11 +17,11 @@ class QueueSession extends ChangeNotifier {
   QueueSession({
     required this.request,
     required this.identity,
-    this.auto = false,
+    String autoFor = '',
     required this.saveAuto,
     bool transportAvailable = true,
     bool poll = true,
-  }) : _transportAvailable = transportAvailable {
+  }) : _transportAvailable = transportAvailable, _autoFor = autoFor {
     if (poll) {
       _timer = Timer.periodic(const Duration(seconds: 5), (_) => refresh());
       scheduleMicrotask(refresh);
@@ -29,14 +29,23 @@ class QueueSession extends ChangeNotifier {
   }
   final QueueRequest request;
   final String Function() identity;
-  final void Function(bool) saveAuto;
+  final void Function(String) saveAuto;
+
+  /// The service the user turned Auto mode on for. Another one, or this one
+  /// pointed elsewhere, has to be turned on again.
+  String _autoFor;
+  bool get auto => _autoFor.isNotEmpty && _autoFor == identity();
+
+  /// Versions Auto mode already asked to start. Each is asked for once: a lost
+  /// reply is checked by a person, never replayed.
+  final _autoAsked = <String>{};
   Timer? _timer;
   String? _snapshotIdentity;
   bool _disposed = false;
   bool _transportAvailable;
   bool _refreshAfterRecovery = false;
   int _transportGeneration = 0;
-  bool loading = false, acting = false, connected = false, auto;
+  bool loading = false, acting = false, connected = false;
   String? error;
   DateTime? sampledAt;
   Map<String, dynamic> snapshot = {};
@@ -58,9 +67,48 @@ class QueueSession extends ChangeNotifier {
   }
 
   void setAuto(bool value) {
-    auto = value;
-    saveAuto(value);
+    _autoFor = value ? identity() : '';
+    saveAuto(_autoFor);
     _notify();
+    unawaited(_approveReady());
+  }
+
+  /// The versions waiting for nothing but a start, oldest first.
+  List<Map<String, dynamic>> get awaitingStart =>
+      [
+        for (final task in tasks)
+          if (task['state'] == 'ready' &&
+              task['id'] is String &&
+              task['digest'] is String &&
+              task['approved_at'] == null &&
+              task['claimed_at'] == null &&
+              task['stop_requested_at'] == null &&
+              task['successor_task_id'] == null)
+            task,
+      ]..sort(
+        (a, b) => '${a['created_at'] ?? ''}'.compareTo(
+          '${b['created_at'] ?? ''}',
+        ),
+      );
+
+  /// Auto mode: starts what is ready exactly as the button does, one at a time
+  /// and each from the state the last one returned.
+  Future<void> _approveReady() async {
+    while (!_disposed && auto && connected && !acting && !loading) {
+      final task = awaitingStart
+          .where((task) => !_autoAsked.contains('${task['id']}:${task['digest']}'))
+          .firstOrNull;
+      if (task == null) return;
+      _autoAsked.add('${task['id']}:${task['digest']}');
+      try {
+        await action('/api/tasks/${task['id']}/start', {
+          'digest': task['digest'],
+        });
+      } catch (_) {
+        // [action] has put it in [error]; the task keeps its start button.
+        return;
+      }
+    }
   }
 
   Future<Map<String, dynamic>> _request(
@@ -107,6 +155,7 @@ class QueueSession extends ChangeNotifier {
       loading = false;
       _notify();
       _refreshRecoveredTransport();
+      unawaited(_approveReady());
     }
   }
 
@@ -171,7 +220,7 @@ class QueueSession extends ChangeNotifier {
   ) async {
     if (_disposed) throw StateError('任务页已关闭');
     if (acting || loading) throw StateError('正在同步，请稍后重试');
-    if (auto && RegExp(r'/(start|reorder|revise|retry)$').hasMatch(path)) {
+    if (auto && RegExp(r'/(reorder|revise|retry)$').hasMatch(path)) {
       throw StateError('请先切回编辑模式');
     }
     if (!connected || _snapshotIdentity != identity()) {

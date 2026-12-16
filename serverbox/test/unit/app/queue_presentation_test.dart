@@ -322,7 +322,7 @@ void main() {
     expect(card('ready').primary, QueueTaskAction.start);
     expect(card('ready').secondary, isEmpty);
     final manual = card('ready', control: 'withdraw', auto: true);
-    expect(manual.primary, isNull);
+    expect(manual.primary, QueueTaskAction.start);
     expect(manual.secondary, [
       QueueTaskAction.editMode,
       QueueTaskAction.withdrawDraft,

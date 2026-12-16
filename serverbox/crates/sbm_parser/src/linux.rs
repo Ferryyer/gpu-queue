@@ -2,9 +2,67 @@
 
 use crate::types::*;
 
+/// What [commands::CPU] and [commands::MEM] print between `/proc` and the
+/// container's own cgroup v2 files. Absent on a server that is not a container.
+pub const CGROUP_MARKER: &str = "__SBM_CGROUP__";
+
+/// CPU ticks of the machine, or of the container's shared quota when it has
+/// one smaller than the machine — see [`cgroup_cpu`].
+pub fn parse_cpu(raw: &str) -> Vec<CpuCore> {
+    let (host, cgroup) = raw.split_once(CGROUP_MARKER).unwrap_or((raw, ""));
+    let cores = parse_proc_stat(host);
+    cgroup_cpu(cgroup, cores.len().saturating_sub(1)).unwrap_or(cores)
+}
+
+/// `cpu.max`, `/proc/uptime` and `cpu.stat` as `/proc/stat` ticks: everything
+/// the quota could have run since boot, less what was used, is idle. The usage
+/// is therefore a share of the quota, and counts everyone in the container.
+///
+/// The kernel keeps no per-thread figures for a cgroup, so the quota is split
+/// over that many equal pseudo-cores, as `bsd::parse_cpu` does; they carry the
+/// count, not a reading of their own.
+fn cgroup_cpu(raw: &str, host_cores: usize) -> Option<Vec<CpuCore>> {
+    let mut lines = raw.trim_start().lines();
+    let mut max = lines.next()?.split_whitespace();
+    // `max` (no limit) does not parse, which leaves the machine's figures.
+    let quota: f64 = max.next()?.parse().ok()?;
+    let period: f64 = max.next()?.parse().ok()?;
+    let limit = quota / period;
+    if !limit.is_finite() || limit <= 0.0 || limit >= host_cores as f64 {
+        return None;
+    }
+    let uptime: f64 = lines.next()?.split_whitespace().next()?.parse().ok()?;
+    // Microseconds to the 10 ms ticks of `/proc/stat`.
+    let user = stat_value(raw, "user_usec")? / 10_000;
+    let sys = stat_value(raw, "system_usec")? / 10_000;
+    let idle = ((uptime * 100.0 * limit) as u64).saturating_sub(user + sys);
+
+    let count = limit.ceil() as u64;
+    let core = |id: String, share: u64| CpuCore {
+        id,
+        user: user / share,
+        sys: sys / share,
+        nice: 0,
+        idle: idle / share,
+        iowait: 0,
+        irq: 0,
+        softirq: 0,
+    };
+    Some(
+        std::iter::once(core("cpu".into(), 1))
+            .chain((0..count).map(|i| core(format!("cpu{i}"), count)))
+            .collect(),
+    )
+}
+
+/// One `key value` line of a cgroup `*.stat` file
+fn stat_value(raw: &str, key: &str) -> Option<u64> {
+    meminfo_value(raw, key)
+}
+
 /// cpu lines of /proc/stat (Dart `SingleCpuCore.parse`):
 /// first line must be `cpu`/`cpuN`, stop at the first non-cpu line; skip lines with fewer than 8 fields
-pub fn parse_cpu(raw: &str) -> Vec<CpuCore> {
+fn parse_proc_stat(raw: &str) -> Vec<CpuCore> {
     let mut cores = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
@@ -44,14 +102,42 @@ pub fn parse_cpu(raw: &str) -> Vec<CpuCore> {
     cores
 }
 
-/// /proc/meminfo (Dart `Memory.parse`), in KiB
+/// /proc/meminfo (Dart `Memory.parse`), in KiB, or the container's shared
+/// limit when it has one smaller than the machine
 pub fn parse_mem(raw: &str) -> Option<Memory> {
-    let get = |key: &str| meminfo_value(raw, key);
+    let (host, cgroup) = raw.split_once(CGROUP_MARKER).unwrap_or((raw, ""));
+    let get = |key: &str| meminfo_value(host, key);
     let total = get("MemTotal:")?;
+    if let Some(limited) = cgroup_mem(cgroup, total) {
+        return Some(limited);
+    }
     Some(Memory {
         total,
         free: get("MemFree:").unwrap_or(0),
         avail: get("MemAvailable:").unwrap_or(0),
+    })
+}
+
+/// `memory.max`, `memory.current` and `memory.stat`, in KiB. As in `MemAvailable`,
+/// the page cache and slab the kernel gives back on demand count as available.
+fn cgroup_mem(raw: &str, host_total: u64) -> Option<Memory> {
+    let mut lines = raw.trim_start().lines();
+    // `max` (no limit) does not parse, which leaves the machine's figures.
+    let total = lines.next()?.trim().parse::<u64>().ok()? / 1024;
+    let current = lines.next()?.trim().parse::<u64>().ok()? / 1024;
+    if total == 0 || total >= host_total {
+        return None;
+    }
+    let reclaimable: u64 = ["inactive_file", "active_file", "slab_reclaimable"]
+        .iter()
+        .filter_map(|key| stat_value(raw, key))
+        .fold(0u64, u64::saturating_add)
+        / 1024;
+    let free = total.saturating_sub(current);
+    Some(Memory {
+        total,
+        free,
+        avail: free.saturating_add(reclaimable).min(total),
     })
 }
 

@@ -319,7 +319,8 @@ List<DetailMetric> serverDetailMetrics(
           (k: 'user', v: ReadingFmt.pct(ss.cpu.user)),
           if (ss.system == SystemType.linux) ...[
             (k: 'sys', v: ReadingFmt.pct(ss.cpu.sys)),
-            (k: 'io', v: ReadingFmt.pct(ss.cpu.iowait)),
+            if (!ss.cpu.sharedQuota)
+              (k: 'io', v: ReadingFmt.pct(ss.cpu.iowait)),
           ],
         ],
         series: [HistorySeries('CPU', ChartPalette.accent, w.cpu)],

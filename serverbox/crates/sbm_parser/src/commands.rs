@@ -99,7 +99,14 @@ pub const LINUX: &[CommandSpec] = &[
         // matching the prose exactly as before.
         cmd: "cat /etc/os-release /usr/lib/os-release 2>/dev/null | grep -E '^(ID|ID_LIKE|PRETTY_NAME)=' || cat /etc/*-release 2>/dev/null | grep ^PRETTY_NAME",
     },
-    CommandSpec { key: CPU, cmd: "cat /proc/stat | grep cpu" },
+    // In a container `/proc` still describes the whole machine, while what its
+    // users share is the cgroup's limit. These files sit at the mount's root
+    // only inside a container, so an ordinary server prints nothing after the
+    // marker's test and is read as before — see `linux::CGROUP_MARKER`.
+    CommandSpec {
+        key: CPU,
+        cmd: "cat /proc/stat | grep cpu; if [ -r /sys/fs/cgroup/cpu.max ]; then echo __SBM_CGROUP__; cat /sys/fs/cgroup/cpu.max /proc/uptime /sys/fs/cgroup/cpu.stat 2>/dev/null; fi",
+    },
     CommandSpec { key: UPTIME, cmd: "uptime" },
     CommandSpec { key: CONN, cmd: "cat /proc/net/snmp" },
     CommandSpec {
@@ -113,7 +120,10 @@ pub const LINUX: &[CommandSpec] = &[
         // `-T` at all.
         cmd: r#"lsblk --bytes --json --output FSTYPE,PATH,NAME,KNAME,MOUNTPOINT,FSSIZE,FSUSED,FSAVAIL,FSUSE%,UUID 2>/dev/null; echo __SBM_DF__; d=$(df -kT 2>/dev/null); case "$d" in *Type*) printf '%s\n' "$d" ;; *) df -k ;; esac"#,
     },
-    CommandSpec { key: MEM, cmd: "cat /proc/meminfo | grep -E 'Mem|Swap'" },
+    CommandSpec {
+        key: MEM,
+        cmd: "cat /proc/meminfo | grep -E 'Mem|Swap'; if [ -r /sys/fs/cgroup/memory.max ]; then echo __SBM_CGROUP__; cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.stat 2>/dev/null; fi",
+    },
     // Quiet on purpose, unlike most of this table. The status function no
     // longer discards stderr — a command that could not run says so in its own
     // segment, and the page prints that where the reading would be (see

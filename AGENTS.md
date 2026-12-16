@@ -16,7 +16,7 @@ Read `REVIEW.md` before modifying queue state, approval, resource lifecycle, or 
 
 ## Core Invariants
 
-- Keep submission and explicit start approval strictly separate; `Edit`/`Auto` and reconnects must never auto-approve tasks.
+- Keep submission and explicit start approval strictly separate; only the owner turning on Auto mode in the app (confirmed, off by default, bound to that service) may stand in for the click, and it must go through the same digest-checked start, once per version. Submission, editing, reconnects and upgrades must never approve a task or turn Auto mode on.
 - Preserve the one-logical-execution contract across retries, duplicate clicks, and reconnects.
 - Keep `SOURCE-SHA256.json` and `downloads/SHA256SUMS` accurate when modifying tracked release/source files.
 - Never commit SSH keys, host configs, personal task databases, or runtime logs.

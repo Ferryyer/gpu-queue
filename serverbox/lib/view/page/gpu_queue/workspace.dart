@@ -1,3 +1,4 @@
+import 'package:fl_lib/fl_lib.dart' show SegmentedTab, SegmentedTabs;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -68,13 +69,15 @@ class QueueModeSwitch extends StatelessWidget {
   final ValueChanged<bool> onChanged;
 
   @override
-  Widget build(BuildContext context) => SegmentedButton<bool>(
+  Widget build(BuildContext context) => SegmentedTabs<bool>(
     segments: const [
-      ButtonSegment(value: false, label: Text('编辑模式')),
-      ButtonSegment(value: true, label: Text('自动监看')),
+      SegmentedTab(value: false, label: '编辑模式', icon: Icons.edit_outlined),
+      SegmentedTab(value: true, label: 'Auto 模式', icon: Icons.auto_mode),
     ],
-    selected: {auto},
-    onSelectionChanged: (selection) => onChanged(selection.single),
+    selected: auto,
+    onSelected: (value) {
+      if (value != auto) onChanged(value);
+    },
   );
 }
 
@@ -90,12 +93,37 @@ class QueueAutoNotice extends StatelessWidget {
       spacing: 8,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        const Text('自动监看只跟踪已授权任务。切回编辑模式后可开始、编辑或调序。'),
+        const Text('自动同意已开启：准备好的任务会直接开始。切回编辑模式后可编辑或调序。'),
         TextButton(onPressed: onEdit, child: const Text('切回编辑模式')),
       ],
     ),
   );
 }
+
+/// Turning Auto mode on is the consent every later start rests on, so it says
+/// what starts right away.
+Future<bool?> confirmQueueAuto(BuildContext context, int ready) =>
+    showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('开启自动同意？'),
+        content: Text(
+          '${ready == 0 ? '' : '现有 $ready 个准备好的任务会立即开始。\n'}'
+          '之后 Agent 提交的任务准备好后也会直接开始，并按需复用或申请 GPU，不再逐个询问。\n'
+          '只对当前服务器生效，app 运行并保持连接时有效。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('开启'),
+          ),
+        ],
+      ),
+    );
 
 Future<bool?> confirmQueueCleanup(BuildContext context, int count) =>
     showDialog<bool>(

@@ -35,7 +35,10 @@ class SettingStore extends SqliteStore with ThemeSettings {
   // the existing encrypted server/key stores.
   late final gpuQueueServer = propertyDefault('gpuQueueServer', '');
   late final gpuQueueBindings = propertyDefault('gpuQueueBindings', '{}');
-  late final gpuQueueAuto = propertyDefault('gpuQueueAuto', false);
+  /// The task service Auto mode approves for, as `QueueSession.identity`; empty
+  /// is off. Not `gpuQueueAuto`, which older versions stored for a mode that
+  /// only watched: that choice was never a consent to start tasks.
+  late final gpuQueueAutoApprove = propertyDefault('gpuQueueAutoApprove', '');
 
   /// Timeout for server connections and related operations.
   late final timeout = propertyDefault('timeOut', 5);

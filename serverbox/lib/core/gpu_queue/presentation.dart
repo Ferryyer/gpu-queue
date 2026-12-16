@@ -648,8 +648,8 @@ abstract final class QueuePresentation {
       case 'ready':
         return QueueTaskActionCardData(
           conclusion: '准备就绪，点击开始后将复用或申请所需 GPU。',
-          detail: auto ? '当前正在自动监看。切回编辑模式后可手动开始。' : null,
-          primary: auto ? null : QueueTaskAction.start,
+          detail: auto ? 'Auto 模式会自动同意并开始。没有自动开始时，可手动点击开始。' : null,
+          primary: QueueTaskAction.start,
           secondary: [
             if (auto) QueueTaskAction.editMode,
             if (!auto && task['version_action'] == 'revise') QueueTaskAction.revise,
