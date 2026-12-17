@@ -92,6 +92,15 @@ except subprocess.TimeoutExpired:
 print('GPUQ_TELEMETRY='+json.dumps({'gpus':gpus,'apps':apps,'at':at,'host':socket.gethostname()}))
 '''
 
+def lane_of(task):
+    return ((task.get('doc') or {}).get('resources') or {}).get('type')
+
+
+def same_lane(resource, required):
+    """A request of unrecorded type is treated as belonging to every lane."""
+    return resource.get('type') in (None, required['type'])
+
+
 class Markflow:
     def __init__(self, store, config):
         self.store, self.config = store, config
@@ -166,6 +175,7 @@ class Markflow:
         if not internal.get('approved_at') or internal.get('timeout_replacement') or internal.get('job_uuid') or internal.get('dispatch') in ['submitting', 'submitted', 'unknown']:
             return []
         return [r for r in self.resources.values() if self.probe_timed_out(r)
+                and same_lane(r, task['doc']['resources'])
                 and r.get('ownership') != 'unknown'
                 and r.get('recorded_phase') not in ['submitting', 'submission_unknown']
                 and (r.get('ready_message') or r.get('ready_notice_consumed') or r.get('telemetry'))]
@@ -491,8 +501,9 @@ class Markflow:
             return None
         replacements = self.replacement_candidates(task)
         replacement_ids = [r['id'] for r in replacements]
-        unresolved = [r for r in self.resources.values() if r['status'] not in ['closed', 'failed'] and r.get('id') not in replacement_ids]
         required = task['doc']['resources']
+        unresolved = [r for r in self.resources.values() if r['status'] not in ['closed', 'failed']
+                      and r.get('id') not in replacement_ids and same_lane(r, required)]
         # A known smaller allocation may be insufficient. Unknown or busy usable
         # allocations must be reconciled rather than treated as absent.
         if any(r['status'] != 'online' or r.get('ownership') == 'unknown' or not telemetry_is_fresh(r) or len([g for g in r.get('telemetry', {}).get('gpus', []) if g['total_mb'] >= memory_mb(required)+reserve_mb(g)]) >= required['gpus'] and r.get('type') == required['type'] for r in unresolved):
@@ -562,24 +573,31 @@ class Markflow:
 
     def select(self, task, active):
         required = task['doc']['resources']
-        if any(t['public'].get('gpu_handoff') == 'artifacts_pending' for t in active):
+        # Each resource type is its own lane: H cards and 4090s are separate
+        # instances, so work or requests of one type do not hold up the other.
+        # The limit of two running tasks stays global.
+        lane = [t for t in active if lane_of(t) in (None, required['type'])]
+        if any(t['public'].get('gpu_handoff') == 'artifacts_pending' for t in lane):
             return None, '等待核验前序任务的共享产物；暂不交接 GPU'
         if any(t['public']['state'] in ['execution_unknown', 'stopping', 'blocked']
                or unresolved_exception(t['public']['state'], t['internal'])
-               or t['internal'].get('dispatch') in ['submitting', 'unknown'] for t in active):
+               or t['internal'].get('dispatch') in ['submitting', 'unknown'] for t in lane):
             return None, '原任务执行状态待核查，暂不增加并行'
-        if any(t['public'].get('gpu_handoff') == 'awaiting_receipt' for t in active):
+        if any(t['public'].get('gpu_handoff') == 'awaiting_receipt' for t in lane):
             return None, '等待前序任务的 GPU 设备归还回执；暂不投放'
         for resource in self.resources.values():
-            if resource['status'] not in ['closed', 'failed'] and resource.get('recorded_phase') in ['submitting', 'submission_unknown']:
+            if (resource['status'] not in ['closed', 'failed'] and same_lane(resource, required)
+                    and resource.get('recorded_phase') in ['submitting', 'submission_unknown']):
                 return None, f"申请 {resource['id']} 的提交回执待核查；已暂停新增申请，避免重复提交"
-        if active and (len(active) >= 2 or required['memory_gb'] is None or any(t['doc']['resources']['memory_gb'] is None for t in active)):
+        if len(active) >= 2 or lane and (required['memory_gb'] is None or any(t['doc']['resources']['memory_gb'] is None for t in lane)):
             return None, '默认顺序执行；未满足安全并行条件'
         reserved = set()
         for running in active:
             devices = running['internal'].get('gpu_uuids')
             if not devices or len(set(devices)) != running['doc']['resources']['gpus']:
-                return None, '前序任务的 GPU 设备归属待核查；暂不投放'
+                if running in lane:
+                    return None, '前序任务的 GPU 设备归属待核查；暂不投放'
+                continue
             reserved.update(devices)
         device_returns, allocation_returns = {}, {}
         unverified_allocations = set()
@@ -590,7 +608,7 @@ class Markflow:
             internal = prior['internal']
             request = internal.get('request_uuid') or prior['public'].get('request_uuid')
             owner_closed = internal.get('owner_closed')
-            if owner_closed and gpu_work_pending(prior):
+            if owner_closed and gpu_work_pending(prior) and lane_of(prior) in (None, required['type']):
                 if not request or owner_closed.get('dispatch_unverified'):
                     closed_at = terminal_time(owner_closed.get('at'), current)
                     unbound_closed_at = max(unbound_closed_at, closed_at or current)
@@ -639,10 +657,10 @@ class Markflow:
             if blocked.intersection(g['uuid'] for g in gpus) and sum(g['uuid'] not in blocked for g in gpus) < required['gpus']:
                 waiting_reason = '等待前序任务归还 GPU；所需设备仍被占用'
                 continue
-            if active:
+            if lane:
                 if not sustained_low_utilization(resource.get('samples', []), time.time()):
                     continue
-                if time.time()-max(t['internal'].get('dispatched_at', time.time()) for t in active) < 300:
+                if time.time()-max(t['internal'].get('dispatched_at', time.time()) for t in lane) < 300:
                     continue
             occupied = blocked | {row[0] for row in telemetry.get('apps', [])}
             stale = {gpu['uuid'] for gpu in gpus
@@ -651,7 +669,7 @@ class Markflow:
                 waiting_reason = '等待设备归还后的新 GPU 采样'
             required_mb = memory_mb(required)
             unavailable = occupied | stale
-            available = [g for g in gpus if g['uuid'] not in unavailable and g['total_mb']-g['used_mb'] >= required_mb+reserve_mb(g, parallel=bool(active))]
+            available = [g for g in gpus if g['uuid'] not in unavailable and g['total_mb']-g['used_mb'] >= required_mb+reserve_mb(g, parallel=bool(lane))]
             available.sort(key=lambda gpu: gpu['total_mb']-gpu['used_mb'], reverse=True)
             if len(available) >= required['gpus']:
                 return (resource, [g['uuid'] for g in available[:required['gpus']]]), ''
@@ -664,7 +682,7 @@ class Markflow:
             return None, 'GPU 已就绪；当前空闲显存或并行条件尚不满足任务要求'
         replaceable = {r['id'] for r in self.replacement_candidates(task)}
         for resource in self.resources.values():
-            if resource['status'] in ['closed', 'failed']:
+            if resource['status'] in ['closed', 'failed'] or not same_lane(resource, required):
                 continue
             if resource['id'] in replaceable:
                 continue

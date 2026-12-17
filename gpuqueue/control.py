@@ -363,11 +363,16 @@ class Control:
         if pending:
             resources = {r['id']: r for r in (heartbeat or {}).get('resources', [])}
             auth = (heartbeat or {}).get('feishu_auth') or {}
-            head = pending[0]
-            pending_phase(head, resources, auth, replacements.get(head['id']))
-            for task in pending[1:]:
-                task.update(queue_stage='predecessor', phase=f"等待前序任务 {head['id']}。{head['phase']}",
-                            phase_updated_at=head['phase_updated_at'] or task['phase_updated_at'])
+            heads = {}
+            for task in pending:
+                kind = (task.get('resources') or {}).get('type')
+                head = heads.get(kind)
+                if head is None:
+                    heads[kind] = task
+                    pending_phase(task, resources, auth, replacements.get(task['id']))
+                else:
+                    task.update(queue_stage='predecessor', phase=f"等待前序任务 {head['id']}。{head['phase']}",
+                                phase_updated_at=head['phase_updated_at'] or task['phase_updated_at'])
         return tasks
 
     def _state(self, db, *, include_deleted=False, browser=False):
@@ -683,7 +688,10 @@ class Control:
                 return {'claimed': True, 'at': task['claimed_at']}
             if state['revision'] != revision:
                 raise QueueChanged('队列刚刚变化，下一轮同步后继续')
-            eligible = [t for t in state['tasks'] if t['approved_at'] and not t['claimed_at'] and t['state'] in LIVE]
+            # Each resource type has its own head; see Service.tick.
+            kind = (task.get('resources') or {}).get('type')
+            eligible = [t for t in state['tasks'] if t['approved_at'] and not t['claimed_at'] and t['state'] in LIVE
+                        and (t.get('resources') or {}).get('type') == kind]
             if not eligible or eligible[0]['id'] != task_id:
                 raise QueueChanged('队列顺序已变化')
             at = now()

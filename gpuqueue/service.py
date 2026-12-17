@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 from .core import Store, HOME, DEFAULT_ROOT, TERMINAL, atomic_json, read_json, canonical, document_digest, now
-from .platform import Markflow, PlatformError
+from .platform import Markflow, PlatformError, lane_of
 from .feishu import FeishuAuthError
 from .resources import (
     allocation_closure, gpu_work_pending, original_dispatch, published_resources,
@@ -901,9 +901,24 @@ class Service:
                           and t['public']['state'] in ['queued', 'waiting_gpu', 'checking_resources']], key=lambda t: t['internal']['position'])
         self.platform.refresh(active=bool(active or pending))
         self.record_release_intents(tasks)
-        if not pending:
-            return
-        task = pending[0]
+        # One head per resource type, so a waiting H card request does not
+        # hold up a 4090 task or the reverse. A lane's failure is reported
+        # after the other lane has had its turn.
+        heads, failure = {}, None
+        for task in pending:
+            heads.setdefault(lane_of(task), task)
+        for task in heads.values():
+            try:
+                if self.start_head(task, active):
+                    active.append(task)
+            except QueueChanged:
+                raise
+            except Exception as error:
+                failure = failure or error
+        if failure:
+            raise failure
+
+    def start_head(self, task, active):
         if task['internal'].get('approval_receipt_id') and (
                 task['internal'].get('approval_digest') != task['digest']
                 or document_digest(task['doc']) != task['digest']):
@@ -911,17 +926,18 @@ class Service:
         selection, reason = self.platform.select(task, active)
         if selection:
             self.dispatch(task, selection)
-        else:
-            previous = deepcopy(task)
-            task['public'].update(state='waiting_gpu', phase=reason)
-            self.save_if_changed(task, previous)
-            if not active:
-                request_id = self.platform.request(task)
-                if request_id:
-                    previous = deepcopy(task)
-                    task['public'].update(phase=f'{reason}；GPU 申请 {request_id} 已保存，等待平台就绪通知',
-                                          request_uuid=request_id)
-                    self.save_if_changed(task, previous)
+            return True
+        previous = deepcopy(task)
+        task['public'].update(state='waiting_gpu', phase=reason)
+        self.save_if_changed(task, previous)
+        if not any(lane_of(t) in (None, lane_of(task)) for t in active):
+            request_id = self.platform.request(task)
+            if request_id:
+                previous = deepcopy(task)
+                task['public'].update(phase=f'{reason}；GPU 申请 {request_id} 已保存，等待平台就绪通知',
+                                      request_uuid=request_id)
+                self.save_if_changed(task, previous)
+        return False
 
     def record_release_intents(self, tasks):
         """Track the user's intent without pretending an unsupported release ran."""
